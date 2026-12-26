@@ -42,7 +42,7 @@ class ReflowBook(doc: Doc, override val path: String, override val format: Strin
     private var viewW = 0; private var viewH = 0
     private var typo = Typography()
 
-    /** A layout for a small page when something asks before the reader has laid the book out (the importer's count). */
+    /** A layout for a small page when something asks before the reader has laid the book out. */
     private fun ensure(): Paginator {
         pag?.let { return it }
         return paginate(400, 600, Typography())
@@ -57,6 +57,31 @@ class ReflowBook(doc: Doc, override val path: String, override val format: Strin
     }
 
     override val pageCount: Int get() = ensure().pages.size
+
+    /** Import rejects a blank one-page document. Two complete pages are enough to make that decision. */
+    internal fun isEmptyForImport(): Boolean {
+        val t = Typography()
+        val p = Paginator(doc, t, 400, 600, pixelsPerPoint, Faces(t))
+        try {
+            p.run(maxPages = 2)
+            return p.pages.size == 1 && pageText(p.pages.first()).isBlank()
+        } finally {
+            p.close()
+        }
+    }
+
+    /** Lay out and draw just the first page at the shelf's cover dimensions. */
+    internal fun coverThumbnail(width: Int): Bitmap {
+        val t = Typography()
+        val p = Paginator(doc, t, 1264, 1680, pixelsPerPoint, Faces(t))
+        try {
+            p.run(maxPages = 1)
+            val rect = RectF(0f, 0f, 1264 / pixelsPerPoint, 1680 / pixelsPerPoint)
+            return renderPage(p, p.pages.first(), width / rect.width(), rect, null)
+        } finally {
+            p.close()
+        }
+    }
 
     override fun layout(widthPx: Int, heightPx: Int, t: Typography): Boolean {
         val k = Book.Layouts.Key(widthPx / pixelsPerPoint, heightPx / pixelsPerPoint, t.fontSize, Book.Layouts.style(t))
@@ -124,12 +149,14 @@ class ReflowBook(doc: Doc, override val path: String, override val format: Strin
 
     override fun render(page: Int, scale: Float, clip: RectF?, abort: Book.Abort?): Bitmap {
         val p = ensure()
-        val pg = p.pages.getOrNull(page.coerceIn(0, p.pages.size - 1))
-        val r = clip ?: pageSize(page)
+        return renderPage(p, p.pages[page.coerceIn(0, p.pages.lastIndex)], scale, clip ?: pageSize(page), abort)
+    }
+
+    private fun renderPage(p: Paginator, pg: Paginator.Page, scale: Float, r: RectF, abort: Book.Abort?): Bitmap {
         val w = (r.width() * scale + 0.5f).toInt().coerceAtLeast(1); val h = (r.height() * scale + 0.5f).toInt().coerceAtLeast(1)
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         bmp.eraseColor(0xFFFFFFFF.toInt())
-        if (pg != null && (abort == null || !abort.aborted)) {
+        if (abort == null || !abort.aborted) {
             val c = Canvas(bmp)
             val s = scale / pixelsPerPoint   // the layout is in px at the panel's density; another scale is a zoom of it
             c.scale(s, s)
@@ -206,7 +233,10 @@ class ReflowBook(doc: Doc, override val path: String, override val format: Strin
 
     /** Soft hyphens left out, as from words and selections: a highlight's words are found in the page's text by them. */
     override fun text(page: Int): String {
-        val p = ensure(); val pg = p.pages.getOrNull(page) ?: return ""
+        return ensure().pages.getOrNull(page)?.let(::pageText).orEmpty()
+    }
+
+    private fun pageText(pg: Paginator.Page): String {
         val sb = StringBuilder()
         for (it in pg.items) {
             val l = it.layout ?: continue

@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.RectF
 import com.bookedos.reader.data.Typography
+import com.bookedos.reader.engine.Book
+import com.bookedos.reader.engine.TestDocs
 import com.bookedos.reader.engine.model.Block
 import com.bookedos.reader.engine.model.BlockStyle
 import com.bookedos.reader.engine.model.Chapter
@@ -38,6 +40,26 @@ class ReflowBookTest {
     private val w = 600; private val h = 800
 
     private fun words(from: Int, n: Int) = (from until from + n).joinToString(" ") { "w%04d".format(it) }
+
+    @Test fun importThumbnailsMatchFullLayout() {
+        for (name in listOf("alice.epub", "harbour.epub", "alice.mobi", "alice.html", "alice.fb2")) {
+            val book = Book.open(TestDocs.file(name)) as ReflowBook
+            try {
+                assertEquals(name, book.pageCount <= 1 && book.text(0).isBlank(), book.isEmptyForImport())
+                book.layout(1264, 1680, Typography())
+                val full = book.render(0, 300f / book.pageSize(0).width())
+                val front = book.coverThumbnail(300)
+                try {
+                    assertTrue(name, full.sameAs(front))
+                } finally {
+                    front.recycle()
+                    full.recycle()
+                }
+            } finally {
+                book.close()
+            }
+        }
+    }
 
     private fun png(): ByteArray {
         val bm = Bitmap.createBitmap(100, 50, Bitmap.Config.ARGB_8888); bm.eraseColor(Color.BLACK)

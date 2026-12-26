@@ -6,6 +6,7 @@ import android.provider.DocumentsContract
 import androidx.test.core.app.ApplicationProvider
 import com.bookedos.reader.data.Db
 import com.bookedos.reader.data.Importer
+import com.bookedos.reader.engine.TestDocs
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +18,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.nio.charset.Charset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Bringing books in: plain text in the encoding it was saved in, and one book on the shelf however many ways the same
@@ -78,6 +82,7 @@ class ImportTest {
         val book = db.book(r.id)!!
         assertEquals("The Long Night", book.title)
         assertEquals("txt", book.format)
+        assertEquals(f.length(), book.size)
         assertFalse("the temporary name is nowhere in the book", File(book.path).readText().contains("import-"))
     }
 
@@ -158,6 +163,75 @@ class ImportTest {
         val r = importer.importFile(again, displayName = "Emma.epub", sourceUri = "https://www.gutenberg.org/ebooks/158.epub3.images")
         assertTrue(r.javaClass.simpleName, r is Importer.Result.Exists && r.id == id)
         assertEquals("nothing copied in for it", listOf("77.epub"), File(ctx.filesDir, "books").list()!!.sorted())
+    }
+
+    @Test fun aFailedBookCommitCanBeRetriedWithoutLeavingARecordOrFile() {
+        val src = File(ctx.cacheDir, "retry.txt").apply { writeText("A book to retry.") }
+        val sql = db.writableDatabase
+        sql.execSQL("CREATE TRIGGER reject_book_commit BEFORE UPDATE OF page_count ON books BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        try {
+            assertTrue(importer.importFile(src) is Importer.Result.Failed)
+            assertTrue(db.books().isEmpty())
+            assertTrue(File(ctx.filesDir, "books").listFiles().orEmpty().isEmpty())
+        } finally {
+            sql.execSQL("DROP TRIGGER reject_book_commit")
+        }
+        assertTrue(importer.importFile(src) is Importer.Result.Added)
+        assertTrue(File(db.books().single().path).exists())
+    }
+
+    @Test fun aStaleFolderSizeDoesNotHideAByteForByteDuplicate() {
+        val sample = TestDocs.file("harbour.epub")
+        val uri = Uri.parse("content://test.folder/document/harbour")
+        org.robolectric.Shadows.shadowOf(ctx.contentResolver).registerInputStream(uri, sample.inputStream())
+        val result = importer.importUri(Importer.Found(uri, sample.name, sample.length() - 1, 0))
+        assertTrue(result is Importer.Result.Added)
+        val book = db.books().single()
+        assertEquals(sample.length(), book.size)
+        val again = importer.importFile(sample, sourceUri = "https://example.test/harbour.epub")
+        assertTrue(again is Importer.Result.Exists && again.id == book.id && !again.sameSource)
+        assertEquals(1, db.books().size)
+    }
+
+    @Test fun aSweepRemovesAnAbandonedPublishedCopyAndKeepsReferencedFiles() {
+        val src = File(ctx.cacheDir, "kept.txt").apply { writeText("A book to keep.") }
+        val added = importer.importFile(src) as Importer.Result.Added
+        val kept = File(db.book(added.id)!!.path)
+        val abandoned = File(kept.parentFile, "book-abandoned.html").apply { writeText("Interrupted import") }
+        val legacy = File(kept.parentFile, "77.epub").apply { writeText("Older file") }
+        importer.sweep()
+        assertTrue(kept.isFile)
+        assertTrue(legacy.isFile)
+        assertFalse(abandoned.exists())
+    }
+
+    @Test fun aRollbackAndAnotherImportCanFinishAtTheSameTime() {
+        db.writableDatabase.execSQL("""
+            CREATE TRIGGER reject_test_book BEFORE UPDATE OF page_count ON books
+            WHEN NEW.uri='content://test/rejected' BEGIN SELECT RAISE(ABORT, 'test failure'); END
+        """.trimIndent())
+        val rejected = File(ctx.cacheDir, "rejected.txt").apply { writeText("This book will be rolled back.") }
+        val kept = File(ctx.cacheDir, "kept.txt").apply { writeText("This book stays on the shelf.") }
+        val start = CountDownLatch(1)
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val bad = workers.submit<Importer.Result> {
+                start.await()
+                importer.importFile(rejected, sourceUri = "content://test/rejected")
+            }
+            val good = workers.submit<Importer.Result> {
+                start.await()
+                Importer(ctx, db).importFile(kept)
+            }
+            start.countDown()
+            assertTrue(bad.get(10, TimeUnit.SECONDS) is Importer.Result.Failed)
+            assertTrue(good.get(10, TimeUnit.SECONDS) is Importer.Result.Added)
+            val saved = File(db.books().single().path)
+            assertTrue(kept.readText() in saved.readText())
+            assertEquals(listOf(saved), saved.parentFile!!.listFiles()!!.toList())
+        } finally {
+            workers.shutdownNow()
+        }
     }
 
     @Test fun aDownloadIsMovedInNotWrittenTwice() {

@@ -6,10 +6,13 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.core.database.sqlite.transaction
 import com.bookedos.reader.engine.Book
+import com.bookedos.reader.engine.layout.ReflowBook
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.Charset
+import java.util.UUID
 
 /**
  * Bringing a document into the library.
@@ -30,7 +33,7 @@ class Importer(private val context: Context, private val db: Db) {
 
     sealed class Result {
         class Added(val id: Long, val title: String) : Result()
-        class Exists(val id: Long) : Result()
+        class Exists(val id: Long, val sameSource: Boolean = true) : Result()
         class Skipped(val name: String, val why: String) : Result()
         class Failed(val name: String, val why: String) : Result()
     }
@@ -41,20 +44,24 @@ class Importer(private val context: Context, private val db: Db) {
      * One document from the picker or a folder. Picked, and then met again in a folder (or in two folders, one inside
      * the other), it was two different URI strings and came in twice, each copy with its own place and notes.
      */
-    fun importUri(uri: Uri): Result {
-        val key = canonical(uri)
+    fun importUri(uri: Uri): Result = importUri(uri, canonical(uri)) { displayName(uri) }
+
+    /** A folder listing already supplied the display name a picker import needs to look up. */
+    fun importUri(doc: Found): Result = importUri(doc.uri, doc.canonicalUri) { doc.name }
+
+    private inline fun importUri(uri: Uri, key: Uri, nameOf: () -> String): Result {
         bookFor(key, uri)?.let { return Result.Exists(it) }
-        val (name, size) = describe(uri)
+        val name = nameOf()
         val ext = name.substringAfterLast('.', "").lowercase()
         if (ext !in Book.EXTENSIONS) return Result.Skipped(name, "format .$ext is not supported")
         return withTemp(ext) { tmp ->
             try {
                 context.contentResolver.openInputStream(uri)?.use { i -> FileOutputStream(tmp).use { o -> i.copyTo(o, 256 * 1024) } }
                     ?: return Result.Failed(name, "could not be read")
-            } catch (e: Exception) { tmp.delete(); return Result.Failed(name, e.message ?: "could not be read") }
+            } catch (e: Exception) { return Result.Failed(name, e.message ?: "could not be read") }
             // the same file through another provider (Downloads' own ids, a file manager's): the bytes say so
-            sameFile(tmp, ext)?.let { tmp.delete(); return Result.Exists(it) }
-            finish(key.toString(), tmp, name, size)
+            sameFile(tmp, ext)?.let { return Result.Exists(it, sameSource = false) }
+            finish(key.toString(), tmp, name)
         }
     }
 
@@ -65,14 +72,13 @@ class Importer(private val context: Context, private val db: Db) {
      * second time.
      */
     fun importFile(src: File, displayName: String = src.name, sourceUri: String = Uri.fromFile(src).toString(), move: Boolean = false): Result {
-        db.bookByUri(sourceUri)?.let { return Result.Exists(it.id) }
+        db.bookIdByUri(sourceUri)?.let { return Result.Exists(it) }
         val ext = displayName.substringAfterLast('.', src.extension).lowercase()
         if (ext !in Book.EXTENSIONS) return Result.Skipped(displayName, "format .$ext is not supported")
-        sameFile(src, ext)?.let { return Result.Exists(it) }
-        val size = src.length()
+        sameFile(src, ext)?.let { return Result.Exists(it, sameSource = false) }
         return withTemp(ext) { tmp ->
-            try { takeIn(src, tmp, move) } catch (e: Exception) { tmp.delete(); return Result.Failed(displayName, e.message ?: "could not be copied") }
-            finish(sourceUri, tmp, displayName, size)
+            try { takeIn(src, tmp, move) } catch (e: Exception) { return Result.Failed(displayName, e.message ?: "could not be copied") }
+            finish(sourceUri, tmp, displayName)
         }
     }
 
@@ -81,9 +87,16 @@ class Importer(private val context: Context, private val db: Db) {
      * leaves alone until [block] has done with it.
      */
     private inline fun <T> withTemp(ext: String, block: (File) -> T): T {
-        val stem = "import-${System.nanoTime()}"
+        val stem = "import-${UUID.randomUUID()}"
+        val tmp = File(booksDir, "$stem.${Book.engineExt(ext)}")
         writing.add(stem)
-        try { return block(File(booksDir, "$stem.${Book.engineExt(ext)}")) } finally { writing.remove(stem) }
+        try {
+            return block(tmp)
+        } finally {
+            tmp.delete()
+            if (ext == "txt") File(booksDir, "$stem.html").delete()
+            writing.remove(stem)
+        }
     }
 
     /**
@@ -100,20 +113,13 @@ class Importer(private val context: Context, private val db: Db) {
      * before URIs were made canonical, in a folder's tree form (.../tree/<any>/document/<the same id>).
      */
     private fun bookFor(key: Uri, raw: Uri): Long? {
-        db.bookByUri(key.toString())?.let { return it.id }
-        if (raw != key) db.bookByUri(raw.toString())?.let { return it.id }
+        db.bookIdByUri(key.toString())?.let { return it }
+        if (raw != key) db.bookIdByUri(raw.toString())?.let { return it }
         val seg = key.pathSegments
         if (key.scheme != "content" || seg.size != 2 || seg[0] != "document") return null
-        val head = "content://${key.encodedAuthority}/tree/"
-        val tail = "/document/" + key.encodedPath!!.substringAfterLast('/')
-        // LIKE narrows (it ignores ASCII case); the exact match is made here
-        db.readableDatabase.rawQuery("SELECT id, uri FROM books WHERE uri LIKE ? ESCAPE '\\'", arrayOf(like(head) + "%" + like(tail))).use { c ->
-            while (c.moveToNext()) { val u = c.getString(1); if (u.startsWith(head) && u.endsWith(tail)) return c.getLong(0) }
-        }
-        return null
+        val authority = key.encodedAuthority ?: return null
+        return db.bookIdByTreeDocument(authority, key.encodedPath!!.substringAfterLast('/'))
     }
-
-    private fun like(s: String) = s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
     /**
      * A book on the shelf whose kept file holds exactly the bytes of [f], or null. Only books of the same format and
@@ -122,7 +128,7 @@ class Importer(private val context: Context, private val db: Db) {
     private fun sameFile(f: File, format: String): Long? {
         val len = f.length()
         if (len <= 0L) return null
-        db.readableDatabase.rawQuery("SELECT id, path FROM books WHERE format = ? AND (size = ? OR size = 0)", arrayOf(format, len.toString())).use { c ->
+        db.readableDatabase.rawQuery("SELECT id, path FROM books WHERE format = ? AND size IN (?, 0)", arrayOf(format, len.toString())).use { c ->
             while (c.moveToNext()) {
                 val other = File(c.getString(1))
                 if (other.length() == len && sameBytes(f, other)) return c.getLong(0)
@@ -153,30 +159,59 @@ class Importer(private val context: Context, private val db: Db) {
         return n
     }
 
-    private fun finish(uri: String, tmpIn: File, name: String, size: Long): Result {
+    private fun finish(uri: String, tmpIn: File, name: String): Result {
         val ext = name.substringAfterLast('.', tmpIn.extension).lowercase()
-        val tmp = if (tmpIn.extension == "txt") textToHtml(tmpIn) else tmpIn
-        // open it once now: a file the engine cannot open does not go on the shelf
-        val book = try { Book.open(tmp) } catch (e: Exception) { tmp.delete(); return Result.Failed(name, "the engine could not open it: ${e.message ?: e.javaClass.simpleName}") }
-        // a container the engine "opens" but finds nothing in (a KF8-only AZW3, say) is not a book on the shelf
-        val empty = try { book.isReflowable && book.pageCount <= 1 && book.text(0).isBlank() } catch (_: Exception) { false }
-        if (empty) { book.close(); tmp.delete(); return Result.Failed(name, if (ext == "azw3" || ext == "azw") "no readable text (KF8-only Kindle file); convert it to EPUB with Calibre" else "no readable text") }
+        // The provider's size is a hint for folder rescans. Record the bytes received before any conversion.
+        val size = tmpIn.length()
+        val tmp: File
         val title: String; val author: String; val pageCount: Int
+        var thumbnail: Bitmap? = null
         try {
-            title = book.title.ifBlank { name.substringBeforeLast('.').replace('_', ' ') }
-            author = book.author
-            pageCount = if (book.isReflowable) 0 else book.pageCount
-        } finally { book.close() }
-        val id = db.addBook(uri, tmp.absolutePath, title, author, ext, size)
-        if (id < 0) { tmp.delete(); return db.bookByUri(uri)?.let { Result.Exists(it.id) } ?: Result.Failed(name, "database refused it") }
-        val dest = File(booksDir, "$id.${tmp.extension}")
-        if (!tmp.renameTo(dest)) { tmp.copyTo(dest, overwrite = true); tmp.delete() }
-        db.writableDatabase.execSQL("UPDATE books SET path=?, page_count=? WHERE id=?", arrayOf(dest.absolutePath, pageCount, id))
-        renderCover(id, dest)
-        return Result.Added(id, title)
+            tmp = if (tmpIn.extension == "txt") textToHtml(tmpIn) else tmpIn
+            val book = Book.open(tmp)
+            try {
+                val empty = try { book is ReflowBook && book.isEmptyForImport() } catch (_: Exception) { false }
+                if (empty) {
+                    val why = if (ext == "azw3" || ext == "azw") "no readable text (KF8-only Kindle file); convert it to EPUB with Calibre" else "no readable text"
+                    return Result.Failed(name, why)
+                }
+                title = book.title.ifBlank { name.substringBeforeLast('.').replace('_', ' ') }
+                author = book.author
+                pageCount = if (book.isReflowable) 0 else book.pageCount
+                // EPUB and other formats may read images lazily from the file we opened.
+                thumbnail = coverThumbnail(book, name)
+            } finally {
+                book.close()
+            }
+        } catch (e: Exception) {
+            thumbnail?.recycle()
+            return Result.Failed(name, "the engine could not open it: ${e.message ?: e.javaClass.simpleName}")
+        }
+
+        // A rolled-back SQLite ID can be reused while this import is still cleaning up.
+        val kept = File(booksDir, "book-${tmp.name.removePrefix("import-")}")
+        try {
+            val id = try {
+                db.writableDatabase.transaction {
+                    val id = db.addBook(uri, kept.absolutePath, title, author, ext, size)
+                    if (id >= 0) {
+                        takeIn(tmp, kept, move = true)
+                        execSQL("UPDATE books SET page_count=? WHERE id=?", arrayOf(pageCount.toLong(), id))
+                    }
+                    id
+                }
+            } catch (e: Exception) {
+                kept.delete()
+                return Result.Failed(name, e.message ?: "could not be saved")
+            }
+            if (id < 0) return db.bookIdByUri(uri)?.let { Result.Exists(it) } ?: Result.Failed(name, "database refused it")
+            if (thumbnail != null) saveCover(id, thumbnail)
+            return Result.Added(id, title)
+        } finally {
+            thumbnail?.recycle()
+        }
     }
 
-    /** A small picture of the first page for the shelf. Best effort; a book without one shows its title. */
     /**
      * Plain text becomes simple HTML so it reflows as paragraphs in a proportional face: a blank line separates
      * paragraphs, single line breaks inside a paragraph (hard-wrapped Gutenberg text) become spaces, and lines that
@@ -207,26 +242,38 @@ class Importer(private val context: Context, private val db: Db) {
      * switched under it): the copy was deleted from under the import, and that book did not come in.
      */
     fun sweep() {
-        booksDir.listFiles()?.filter { it.name.startsWith("import-") && it.name.substringBeforeLast('.') !in writing }?.forEach { it.delete() }
+        val files = booksDir.listFiles() ?: return
+        files.filter { it.name.startsWith("import-") && it.nameWithoutExtension !in writing }.forEach { it.delete() }
+        // Check for active imports before reading the database. Once an import leaves writing, its row has committed
+        // or rolled back. Only files published by this importer are candidates, so older numbered files are untouched.
+        val published = files.filter { it.name.startsWith("book-") && "import-${it.nameWithoutExtension.removePrefix("book-")}" !in writing }
+        if (published.isNotEmpty()) {
+            val paths = db.bookPaths()
+            published.filter { it.absolutePath !in paths }.forEach { it.delete() }
+        }
         // a removed book's copy left aside when the app died reading its print (LibraryActivity.remove): an hour old at least
-        booksDir.listFiles()?.filter { it.name.startsWith(REMOVED_PREFIX) && System.currentTimeMillis() - it.lastModified() > 3_600_000L }?.forEach { it.delete() }
+        files.filter { it.name.startsWith(REMOVED_PREFIX) && System.currentTimeMillis() - it.lastModified() > 3_600_000L }.forEach { it.delete() }
     }
 
-    fun renderCover(id: Long, file: File) {
+    /** Best effort. A book without a thumbnail shows its title on the shelf. */
+    private fun coverThumbnail(book: Book, name: String): Bitmap? = try {
+        if (book is ReflowBook) book.coverThumbnail(300)
+        else book.render(0, 300f / maxOf(book.pageSize(0).width(), 1f))
+    } catch (e: Exception) {
+        android.util.Log.w("Reader", "cover for $name failed: ${e.message}")
+        null
+    }
+
+    private fun saveCover(id: Long, page: Bitmap) {
         try {
-            val book = Book.open(file)
+            val bmp = trimmed(page)
             try {
-                if (book.isReflowable) book.layout(1264, 1680, Typography())
-                val sz = book.pageSize(0)
-                val scale = 300f / maxOf(sz.width(), 1f)
-                val page = book.render(0, scale)
-                val bmp = trimmed(page)
                 // a write that fails (a full disk) returns false rather than throwing: no half cover left behind
                 val ok = FileOutputStream(coverFile(id)).use { bmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
                 if (!ok) coverFile(id).delete()
+            } finally {
                 if (bmp !== page) bmp.recycle()
-                page.recycle()
-            } finally { book.close() }
+            }
         } catch (e: Exception) { android.util.Log.w("Reader", "cover for $id failed: ${e.message}"); coverFile(id).delete() }
     }
 
@@ -275,7 +322,8 @@ class Importer(private val context: Context, private val db: Db) {
      */
     class Found(val uri: Uri, val name: String, val size: Long, val modified: Long) {
         /** Its one URI ([canonical]). */
-        val address: String get() = canonical(uri).toString()
+        internal val canonicalUri: Uri = canonical(uri)
+        val address: String get() = canonicalUri.toString()
         /**
          * How a folder's check knows this very file again: its address with its size and date. The same address holding
          * other bytes later (a file saved over it, or another one saved under its name) is another file.
@@ -288,7 +336,7 @@ class Importer(private val context: Context, private val db: Db) {
      * told each one and what became of it.
      */
     fun scanTree(tree: Uri, onEach: (Found, Result) -> Unit, isCancelled: () -> Boolean) =
-        walkTree(tree, { doc -> onEach(doc, importUri(doc.uri)) }, isCancelled)
+        walkTree(tree, { doc -> onEach(doc, importUri(doc)) }, isCancelled)
 
     /**
      * Every supported document under [tree], recursively, handed to [onDoc] as it is met, and nothing imported: for a
@@ -300,8 +348,8 @@ class Importer(private val context: Context, private val db: Db) {
         walk(tree, root, onDoc, isCancelled, 0)
     }
 
-    /** [uri] is on the shelf already, under the one URI it has ([canonical]) or as it came: found without reading the file. */
-    fun has(uri: Uri): Boolean = bookFor(canonical(uri), uri) != null
+    /** The document is on the shelf already, under its canonical or raw URI. */
+    fun has(doc: Found): Boolean = bookFor(doc.canonicalUri, doc.uri) != null
 
     private fun walk(tree: Uri, children: Uri, onDoc: (Found) -> Unit, isCancelled: () -> Boolean, depth: Int) {
         if (depth > 6 || isCancelled()) return
@@ -456,13 +504,13 @@ class Importer(private val context: Context, private val db: Db) {
         }
     }
 
-    private fun describe(uri: Uri): Pair<String, Long> {
-        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "document"; var size = 0L
+    private fun displayName(uri: Uri): String {
+        val fallback = uri.lastPathSegment?.substringAfterLast('/') ?: "document"
         try {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
-                if (it.moveToFirst()) { it.getString(0)?.let { n -> name = n }; if (!it.isNull(1)) size = it.getLong(1) }
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) return it.getString(0) ?: fallback
             }
         } catch (_: Exception) {}
-        return name to size
+        return fallback
     }
 }

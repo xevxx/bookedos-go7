@@ -77,7 +77,8 @@ class Paginator(private val doc: Doc, private val t: Typography, private val wid
     /** the blocks a chapter of the contents opens a page at, keyed chapter shl 32 or block ([chapterOpenings]) */
     private val opens: Set<Long> = chapterOpenings()
 
-    fun run(): Paginator {
+    /** Stop after [maxPages] complete pages when a caller only needs the front of the book. */
+    fun run(maxPages: Int = Int.MAX_VALUE): Paginator {
         for ((ci, ch) in doc.chapters.withIndex()) {
             if (only >= 0 && ci != only) continue
             offset = 0
@@ -86,11 +87,19 @@ class Paginator(private val doc: Doc, private val t: Typography, private val wid
             var lastWasHeading = false
             /** the space added under the paragraph above, which the next one's top margin overlaps (CSS margin collapsing) */
             var below = 0f
-            fun flush() { if (cur.isNotEmpty()) { pages.add(Page(ci, cur)); cur = ArrayList() }; y = 0f; below = 0f }
+            fun flush(): Boolean {
+                if (cur.isNotEmpty()) {
+                    pages.add(Page(ci, cur))
+                    if (pages.size == maxPages) return true
+                    cur = ArrayList()
+                }
+                y = 0f; below = 0f
+                return false
+            }
             for ((bi, block) in ch.blocks.withIndex()) {
                 // a chapter of the contents starts here: a page of its own, unless nothing shows on this one yet (the
                 // blank lines a page opened with, a part's title page already broken to by the book)
-                if (y > 0f && opens.isNotEmpty() && ((ci.toLong() shl 32) or bi.toLong()) in opens && cur.any { shows(it) }) flush()
+                if (y > 0f && ((ci.toLong() shl 32) or bi.toLong()) in opens && cur.any { shows(it) } && flush()) return this
                 block.id?.let { anchors["$ci#$it"] = Anchor(ci, offset) }
                 if (marks.isNotEmpty()) marks[ci to bi]?.let { here ->
                     // a mark counts the characters of the paragraph's own text: a list item's bullet and its space come
@@ -100,12 +109,12 @@ class Paginator(private val doc: Doc, private val t: Typography, private val wid
                     for (m in here) anchors["$ci#${m.id}"] = Anchor(ci, offset + if (shown != null) lead + m.char else 0)
                 }
                 when (block) {
-                    is Block.PageBreak -> { flush(); lastWasHeading = false }
+                    is Block.PageBreak -> { if (flush()) return this; lastWasHeading = false }
                     is Block.Rule -> { y += em; below = 0f; lastWasHeading = false }
                     is Block.Image -> {
                         if (block.style.hidden) continue
                         val rect = imageRect(block) ?: continue
-                        if (y > 0f && y + rect.height() > pageHeight) flush()
+                        if (y > 0f && y + rect.height() > pageHeight && flush()) return this
                         val r = RectF(marginX + (pageWidth - rect.width()) / 2f, marginY + y, 0f, 0f).apply { right = left + rect.width(); bottom = top + rect.height() }
                         // a picture takes one character of the running text, as a paragraph's break does, so a page it opens
                         // has a start of its own: sharing the next paragraph's, it lost its token and links to the page after
@@ -117,7 +126,7 @@ class Paginator(private val doc: Doc, private val t: Typography, private val wid
                     }
                     is Block.Paragraph -> {
                         if (block.style.hidden) { registerIds(ci, block); continue }
-                        if (block.style.pageBreakBefore && y > 0f) flush()
+                        if (block.style.pageBreakBefore && y > 0f && flush()) return this
                         val spanned = spanned(ci, block)
                         // blank lines at the head of a page that shows nothing yet stop at a third of it (2026-10-17: "a
                         // full blank page before a new chapter begins"): a converter's page of empty paragraphs over a chapter's
@@ -138,19 +147,19 @@ class Paginator(private val doc: Doc, private val t: Typography, private val wid
                             var last = first
                             while (last + 1 < n && layout.getLineBottom(last + 1) - layout.getLineTop(first) <= room) last++
                             val fits = layout.getLineBottom(last) - layout.getLineTop(first) <= room
-                            if (!fits && y > 0f) { flush(); continue }   // nothing of it fits here: next page (an over-tall single line stays: it must go somewhere)
+                            if (!fits && y > 0f) { if (flush()) return this; continue }   // nothing fits here, except an over-tall line on an empty page
                             // widows and orphans: a paragraph never leaves one line alone at the foot or the head of a page. The
                             // head is seen to first, since keeping two lines together there can leave one alone at the foot, and
                             // then the paragraph moves on whole
                             if (last + 1 < n && n - (last + 1) == 1 && last > first) last--
-                            if (last + 1 < n && last == first && n > 1 && y > 0f) { flush(); continue }
+                            if (last + 1 < n && last == first && n > 1 && y > 0f) { if (flush()) return this; continue }
                             // a heading keeps its first lines of body with it
-                            if (block.style.heading > 0 && last + 1 >= n && y > 0f && pageHeight - (y + layout.getLineBottom(last) - layout.getLineTop(first)) < 2 * em * t.lineHeight) { flush(); continue }
+                            if (block.style.heading > 0 && last + 1 >= n && y > 0f && pageHeight - (y + layout.getLineBottom(last) - layout.getLineTop(first)) < 2 * em * t.lineHeight) { if (flush()) return this; continue }
                             val start = layout.getLineStart(first); val end = layout.getLineEnd(last)
                             cur.add(Item(ci, bi, layout, first, last, marginY + y, marginX, spanned, offset + start, offset + end))
                             y += layout.getLineBottom(last) - layout.getLineTop(first)
                             first = last + 1
-                            if (first < n) flush()
+                            if (first < n && flush()) return this
                         }
                         y += mb; below = mb
                         offset += spanned.length + 1   // the paragraph break counts as one character in the running text
@@ -158,7 +167,7 @@ class Paginator(private val doc: Doc, private val t: Typography, private val wid
                     }
                 }
             }
-            flush()
+            if (flush()) return this
         }
         if (pages.isEmpty()) pages.add(Page(0, emptyList()))
         return this

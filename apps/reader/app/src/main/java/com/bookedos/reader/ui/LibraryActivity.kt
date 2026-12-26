@@ -955,7 +955,7 @@ internal object ShelfImports {
      * How a folder's check brings one new document in: the importer's own, which reads it with the engine. The tests put a
      * stand-in here, the real engine needing a device's files and fonts.
      */
-    internal var importOne: (Importer, Uri) -> Importer.Result = { i, u -> i.importUri(u) }
+    internal var importOne: (Importer, Importer.Found) -> Importer.Result = { importer, doc -> importer.importUri(doc) }
     /** Its progress line, while it runs. */
     var line: String? = null
         private set
@@ -1017,21 +1017,28 @@ internal object ShelfImports {
             val importer = Importer(ctx, Db.of(ctx))
             show(job, "Scanning folder…")
             Thread {
-                var added = 0; var seen = 0; val problems = ArrayList<String>(); val met = ArrayList<String>()
+                val started = android.os.SystemClock.elapsedRealtime()
+                var added = 0; var seen = 0; var existing = 0; var skipped = 0
+                val problems = ArrayList<String>(); val met = ArrayList<String>()
                 val prefs = Prefs(ctx)
                 importer.scanTree(tree, { doc, r ->
                     seen++; met.add(doc.address)
                     when (r) {
                         is Importer.Result.Added -> added++
-                        is Importer.Result.Skipped -> {}
+                        is Importer.Result.Skipped -> skipped++
                         is Importer.Result.Failed -> problems.add("${r.name}: ${r.why}")
                         // a copy of a shelf book under this address: its checks pass over it, as their own finds (review, D2)
-                        is Importer.Result.Exists -> if (!importer.has(doc.uri)) prefs.copyKnown(doc.key)
+                        is Importer.Result.Exists -> {
+                            existing++
+                            if (!r.sameSource) prefs.copyKnown(doc.key)
+                        }
                     }
                     show(job, "Scanning… $seen found, $added added")
                 }, { job.stopped })
                 // the folder asked for whole: a book in it taken off the shelf before is back, and its checks may add it again
                 prefs.docsBack(met)
+                val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                android.util.Log.i("Reader", "Folder import: ${elapsed}ms found=$seen added=$added existing=$existing skipped=$skipped failed=${problems.size} cancelled=${job.stopped}")
                 ended(job, added, problems)
             }.start()
         })
@@ -1059,13 +1066,26 @@ internal object ShelfImports {
         val job = Job(0, folders.size, quiet = true) { job ->
             val importer = Importer(ctx, Db.of(ctx))
             Thread {
+                val started = android.os.SystemClock.elapsedRealtime()
                 // a document still being added when the app last died (the engine crashed on it): failed, not opened again
                 prefs.tryingDoc?.let { prefs.docFailed(it); prefs.tryingDoc = null }
-                var added = 0
+                var seen = 0; var added = 0; var copies = 0; var skipped = 0; var failed = 0
                 for (f in folders) {
                     if (job.stopped) break
-                    importer.walkTree(Uri.parse(f.uri), { doc -> if (addNew(job, importer, prefs, doc)) added++ }, { job.stopped })
+                    importer.walkTree(Uri.parse(f.uri), { doc ->
+                        seen++
+                        when (val result = addNew(job, importer, prefs, doc)) {
+                            is Importer.Result.Added -> added++
+                            is Importer.Result.Exists -> if (!result.sameSource) copies++
+                            is Importer.Result.Skipped -> skipped++
+                            is Importer.Result.Failed -> failed++
+                            null -> {}
+                        }
+                    }, { job.stopped })
                 }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                val unchanged = seen - added - copies - skipped - failed
+                android.util.Log.i("Reader", "Folder check: ${elapsed}ms found=$seen added=$added unchanged=$unchanged copies=$copies skipped=$skipped failed=$failed cancelled=${job.stopped}")
                 ended(job, added, emptyList())
             }.start()
         }
@@ -1073,26 +1093,26 @@ internal object ShelfImports {
     }
 
     /**
-     * One document of a checked folder, on the check's thread: added if it is new, true then. What is known is asked at
+     * One document of a checked folder, on the check's thread. What is known is asked at
      * the moment, not once as the check starts: a book taken off the shelf while it runs stays off (review, D3).
      */
-    private fun addNew(job: Job, importer: Importer, prefs: Prefs, doc: Importer.Found): Boolean {
+    private fun addNew(job: Job, importer: Importer, prefs: Prefs, doc: Importer.Found): Importer.Result? {
         val key = doc.key
-        if (prefs.isRemoved(doc.address, doc.size) || key in prefs.knownCopies || key in prefs.failedDocs || importer.has(doc.uri)) return false
+        if (prefs.isRemoved(doc.address, doc.size) || key in prefs.knownCopies || key in prefs.failedDocs || importer.has(doc)) return null
         // a removed book's very size: read for its print, and left where it is if it is that book under another address
-        if (prefs.removedSize(doc.size)) importer.print(doc.uri)?.let { if (prefs.isRemovedPrint(doc.size, it)) { prefs.docRemoved(doc.address, doc.size, null); return false } }
+        if (prefs.removedSize(doc.size)) importer.print(doc.uri)?.let { if (prefs.isRemovedPrint(doc.size, it)) { prefs.docRemoved(doc.address, doc.size, null); return null } }
         show(job, "Adding new books from your folders…")
         prefs.tryingDoc = key
-        val r = importOne(importer, doc.uri)
+        val r = importOne(importer, doc)
         prefs.tryingDoc = null
-        return when (r) {
-            is Importer.Result.Added -> true
+        when (r) {
+            is Importer.Result.Added -> {}
             // the same bytes as a book on the shelf, under another address: not read again next time
-            is Importer.Result.Exists -> { prefs.copyKnown(key); false }
+            is Importer.Result.Exists -> if (!r.sameSource) prefs.copyKnown(key)
             // not tried again each time the app opens, until the file changes or is picked by hand (review, D1)
-            is Importer.Result.Skipped -> { android.util.Log.i("Reader", "folder check: ${r.name}: ${r.why}"); prefs.docFailed(key); false }
-            is Importer.Result.Failed -> { android.util.Log.w("Reader", "folder check: ${r.name}: ${r.why}"); prefs.docFailed(key); false }
+            is Importer.Result.Skipped, is Importer.Result.Failed -> prefs.docFailed(key)
         }
+        return r
     }
 
     /** The app was opened while an import ran: the folders' check runs once it, and any waiting, have ended. */

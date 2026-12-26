@@ -72,16 +72,15 @@ class ShelfFoldersTest {
         ctx.getSharedPreferences("reader", android.content.Context.MODE_PRIVATE).edit().remove("checkedFolders").remove("removedDocs").remove("removedPrints").remove("knownCopies").remove("failedDocs").remove("tryingDoc").commit()
         prefs.libraryView = "list"; prefs.shelfSource = ""; prefs.darkMode = false
         Robolectric.setupContentProvider(FakeTree::class.java, FakeTree.AUTH)
-        FakeTree.docs.clear(); FakeTree.gate = null
+        FakeTree.docs.clear(); FakeTree.gate = null; FakeTree.documentQueries.set(0)
         FakeTree.dir("root", "Novels", "root/a.epub", "root/b.epub", "root/sub", "root/notes.docx")
         FakeTree.file("root/a.epub", "Alpha.epub"); FakeTree.file("root/b.epub", "Beta.epub"); FakeTree.file("root/notes.docx", "notes.docx")
         FakeTree.dir("root/sub", "Series", "root/sub/c.epub")
         FakeTree.file("root/sub/c.epub", "Gamma.epub")
         // a new document is "read in" by adding its record, as the importer would once the engine had opened it
-        ShelfImports.importOne = { _, u ->
-            val key = Importer.canonical(u).toString(); calls += key
-            val name = FakeTree.docs[DocumentsContract.getDocumentId(u)]!!.name
-            Importer.Result.Added(db.addBook(key, "/p/$name", name.substringBeforeLast('.'), "", "epub", 10), name)
+        ShelfImports.importOne = { _, doc ->
+            calls += doc.address
+            Importer.Result.Added(db.addBook(doc.address, "/p/${doc.name}", doc.name.substringBeforeLast('.'), "", "epub", doc.size), doc.name)
         }
         LibbyStore(ctx).apply { unlink(); enabled = false; refreshOnOpen = true }
         LibbyPlugin.http = { http }
@@ -239,7 +238,7 @@ class ShelfFoldersTest {
         checkNovels()
         addToRoot("root/omega.epub", "Omega.epub", omega)
         addToRoot("root/copy.epub", "Copy.epub")
-        ShelfImports.importOne = { _, u -> calls += Importer.canonical(u).toString(); Importer.Result.Exists(1L) }
+        ShelfImports.importOne = { _, doc -> calls += doc.address; Importer.Result.Exists(1L, sameSource = false) }
         awayAndBack(a)
         waitFor("the check") { calls.isNotEmpty() && !ShelfImports.running }
         assertEquals("Beta and Omega left where they are; only the copy read", listOf(doc("root/copy.epub")), calls.toList())
@@ -402,7 +401,7 @@ class ShelfFoldersTest {
         // the app died while adding Gamma last time
         prefs.tryingDoc = "${doc("root/sub/c.epub")}|10|0"
         addToRoot("root/bad.epub", "Bad.epub")
-        ShelfImports.importOne = { _, u -> calls += Importer.canonical(u).toString(); Importer.Result.Failed("Bad.epub", "no readable text") }
+        ShelfImports.importOne = { _, doc -> calls += doc.address; Importer.Result.Failed("Bad.epub", "no readable text") }
         val a = shelf()
         waitFor("the check") { !ShelfImports.running }
         assertEquals("Gamma not opened again; Bad tried once", listOf(doc("root/bad.epub")), calls.toList())
@@ -456,7 +455,7 @@ class ShelfFoldersTest {
     @Test fun anImportAskedForDuringTheCheckGoesWithoutWaitingForIt() {
         checkNovels()
         val gate = java.util.concurrent.CountDownLatch(1)
-        ShelfImports.importOne = { _, u -> calls += Importer.canonical(u).toString(); gate.await(); Importer.Result.Skipped("x", "stand-in") }
+        ShelfImports.importOne = { _, doc -> calls += doc.address; gate.await(); Importer.Result.Skipped("x", "stand-in") }
         val a = shelf()
         waitFor("the check under way") { calls.isNotEmpty() }
         ShadowToast.reset()
@@ -628,12 +627,31 @@ class ShelfFoldersTest {
         assertFalse("Libby off the shelf: no switch", "Refresh when the app opens" in texts(addBooks()))
     }
 
+    @Test fun manualAndStartupScansUseFolderMetadata() {
+        val bytes = "A book with no embedded title.".toByteArray()
+        FakeTree.dir("root", "Novels")
+        addToRoot("root/opaque-id", "First Book.txt", bytes)
+        val a = shelf()
+        ShelfImports.addFolder(a, tree())
+        waitFor("manual import") { !ShelfImports.running }
+        assertEquals("First Book", db.bookByUri(doc("root/opaque-id"))!!.title)
+
+        addToRoot("root/another-id", "Second Book.txt", "A second book with no embedded title.".toByteArray())
+        ShelfImports.importOne = importOne
+        checkNovels()
+        awayAndBack(a)
+        waitFor("startup import") { db.bookByUri(doc("root/another-id")) != null && !ShelfImports.running }
+        assertEquals("Second Book", db.bookByUri(doc("root/another-id"))!!.title)
+        assertEquals(0, FakeTree.documentQueries.get())
+    }
+
     /** A folder tree as the reader's storage provider answers for one: a document's children, each one's name, size and date, and its bytes. */
     class FakeTree : ContentProvider() {
         data class Doc(val name: String, val mime: String, val children: List<String> = emptyList(), val size: Long = 10L, val modified: Long = 0L, val bytes: ByteArray? = null)
         companion object {
             const val AUTH = "fake.tree"
             val docs = java.util.concurrent.ConcurrentHashMap<String, Doc>()
+            val documentQueries = java.util.concurrent.atomic.AtomicInteger()
             /** While set, a folder's listing waits for it: a scan held as it starts. */
             @Volatile var gate: java.util.concurrent.CountDownLatch? = null
             fun dir(id: String, name: String, vararg children: String) { docs[id] = Doc(name, Document.MIME_TYPE_DIR, children.toList()) }
@@ -651,7 +669,13 @@ class ShelfFoldersTest {
                 } }.toTypedArray())
             }
             val seg = uri.pathSegments
-            if (seg.lastOrNull() == "children") { gate?.await(5, java.util.concurrent.TimeUnit.SECONDS); docs[seg[seg.size - 2]]?.children?.forEach { row(it) } } else row(seg.last())
+            if (seg.lastOrNull() == "children") {
+                gate?.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                docs[seg[seg.size - 2]]?.children?.forEach { row(it) }
+            } else {
+                documentQueries.incrementAndGet()
+                row(seg.last())
+            }
             return c
         }
         override fun openFile(uri: Uri, mode: String): android.os.ParcelFileDescriptor? {

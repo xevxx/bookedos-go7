@@ -39,6 +39,23 @@ class DbTest {
         assertEquals(a, d.bookByUri("content://x/2")!!.id)
     }
 
+    @Test fun `v6 upgrade indexes existing tree documents`() {
+        val ctx = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val old = db()
+        val encodedDocument = "root%2FAlice.epub"
+        val id = old.addBook("content://x/tree/root/document/$encodedDocument", "/p/alice.epub", "Alice", "Lewis Carroll", "epub", 100)
+        old.writableDatabase.execSQL("DROP INDEX books_format_size")
+        old.writableDatabase.execSQL("DROP INDEX books_tree_document")
+        old.writableDatabase.version = 6
+        old.close()
+
+        Db(ctx).use { upgraded ->
+            assertEquals(8, upgraded.readableDatabase.version)
+            assertEquals(id, upgraded.bookIdByTreeDocument("x", encodedDocument))
+            assertNull(upgraded.bookIdByTreeDocument("other", encodedDocument))
+        }
+    }
+
     @Test fun `deleting a book removes its bookmarks, highlights and collection membership`() {
         val d = db()
         val id = d.addBook("content://x/3", "/p/3.epub", "B", "", "epub", 1)

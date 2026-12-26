@@ -27,7 +27,10 @@ import java.util.concurrent.atomic.AtomicLong
 private const val PLUGIN_BOOKS = "CREATE TABLE IF NOT EXISTS plugin_books (book INTEGER PRIMARY KEY, plugin TEXT NOT NULL, ref TEXT NOT NULL, ends INTEGER NOT NULL DEFAULT 0)"
 private const val CATALOGS = "CREATE TABLE IF NOT EXISTS catalogs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL, user TEXT NOT NULL DEFAULT '', pass TEXT NOT NULL DEFAULT '')"
 
-class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reader.db", null, 6) {
+private const val TREE_URI = "uri GLOB 'content://*/tree/*/document/*'"
+private const val TREE_DOCUMENT = "substr(uri, instr(uri, '/document/') + length('/document/'))"
+
+class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reader.db", null, 8) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE books (
@@ -74,6 +77,7 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
         db.execSQL(PLUGIN_BOOKS)
         db.execSQL("CREATE INDEX bm_book ON bookmarks(book)")
         db.execSQL("CREATE INDEX hl_book ON highlights(book, page)")
+        createImportIndexes(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -86,6 +90,12 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
             db.execSQL("ALTER TABLE highlights ADD COLUMN pages INTEGER NOT NULL DEFAULT 0")
         }
         if (oldVersion < 6) db.execSQL(PLUGIN_BOOKS)
+        if (oldVersion < 8) createImportIndexes(db)
+    }
+
+    private fun createImportIndexes(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX books_format_size ON books(format, size)")
+        db.execSQL("CREATE INDEX books_tree_document ON books($TREE_DOCUMENT) WHERE $TREE_URI")
     }
 
     // ------------------------------------------------------------------ catalogs (OPDS)
@@ -128,6 +138,22 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
 
     fun bookByUri(uri: String): Book? = readableDatabase.query("books", bookCols, "uri=?", arrayOf(uri), null, null, null)
         .use { if (it.moveToFirst()) it.book() else null }
+
+    internal fun bookPaths(): Set<String> = readableDatabase.rawQuery("SELECT path FROM books", null).use { c ->
+        buildSet { while (c.moveToNext()) add(c.getString(0)) }
+    }
+
+    internal fun bookIdByUri(uri: String): Long? = readableDatabase.rawQuery("SELECT id FROM books WHERE uri=?", arrayOf(uri))
+        .use { if (it.moveToFirst()) it.getLong(0) else null }
+
+    /** Older folder imports stored the tree URI with the same encoded document ID under any tree root. */
+    internal fun bookIdByTreeDocument(authority: String, document: String): Long? {
+        val prefix = "content://$authority/tree/"
+        return readableDatabase.rawQuery("SELECT id, uri FROM books WHERE $TREE_URI AND $TREE_DOCUMENT = ?", arrayOf(document)).use { c ->
+            while (c.moveToNext()) if (c.getString(1).startsWith(prefix)) return@use c.getLong(0)
+            null
+        }
+    }
 
     fun search(q: String): List<Book> = books(where = "title LIKE ? OR author LIKE ?", args = arrayOf("%$q%", "%$q%"))
 
