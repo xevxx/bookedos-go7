@@ -3,6 +3,8 @@ package com.bookedos.reader
 
 import androidx.test.core.app.ApplicationProvider
 import com.bookedos.reader.data.Db
+import com.bookedos.reader.data.Importer
+import com.bookedos.reader.engine.TestDocs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -39,21 +41,84 @@ class DbTest {
         assertEquals(a, d.bookByUri("content://x/2")!!.id)
     }
 
-    @Test fun `v6 upgrade indexes existing tree documents`() {
+    @Test fun `v6 upgrade fills epub sort metadata without changing reading data`() {
         val ctx = ApplicationProvider.getApplicationContext<android.app.Application>()
         val old = db()
-        val encodedDocument = "root%2FAlice.epub"
-        val id = old.addBook("content://x/tree/root/document/$encodedDocument", "/p/alice.epub", "Alice", "Lewis Carroll", "epub", 100)
+        val path = TestDocs.file("alice.epub").absolutePath
+        val id = old.addBook("content://x/alice", path, "Alice", "Lewis Carroll", "epub", 100)
+        val edited = old.addBook("content://x/edited", path, "Edited Alice", "An Edited Name", "epub", 100)
+        val missing = old.addBook("content://x/missing", "/missing.epub", "Missing", "A Name", "epub", 1)
+        val collection = old.addCollection("Fiction")
+        old.setInCollection(collection, id, true)
+        old.addBookmark(id, 3, 20, "A bookmark")
+        old.addHighlight(id, 3, 20, "text", "[[1,2,3,4]]", "A note")
+        old.book(id)!!.apply { page = 3; pageCount = 8; token = 20; old.saveProgress(this) }
+        old.writableDatabase.execSQL("ALTER TABLE books DROP COLUMN author_sort")
         old.writableDatabase.execSQL("DROP INDEX books_format_size")
         old.writableDatabase.execSQL("DROP INDEX books_tree_document")
         old.writableDatabase.version = 6
         old.close()
 
         Db(ctx).use { upgraded ->
-            assertEquals(8, upgraded.readableDatabase.version)
+            assertEquals(9, upgraded.readableDatabase.version)
+            assertNull(upgraded.book(id)!!.authorSort)
+            assertTrue(Importer(ctx, upgraded).fillExistingAuthorSorts())
+            assertEquals("Carroll, Lewis", upgraded.book(id)!!.authorSort)
+            assertEquals("", upgraded.book(edited)!!.authorSort)
+            assertEquals("An Edited Name", upgraded.book(edited)!!.author)
+            assertEquals("", upgraded.book(missing)!!.authorSort)
+            assertTrue(upgraded.epubsWithoutAuthorSort().isEmpty())
+            assertEquals(3, upgraded.booksIn(collection).single().page)
+            assertEquals(20L, upgraded.book(id)!!.token)
+            assertEquals("A bookmark", upgraded.bookmarks(id).single().label)
+            assertEquals("A note", upgraded.highlights(id).single().note)
+        }
+    }
+
+    @Test fun `v7 upgrade indexes existing tree documents and preserves author sort metadata`() {
+        val ctx = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val old = db()
+        val encodedDocument = "root%2FAlice.epub"
+        val id = old.addBook("content://x/tree/root/document/$encodedDocument", "/p/alice.epub", "Alice", "Lewis Carroll", "epub", 100, "Carroll, Lewis")
+        old.writableDatabase.execSQL("DROP INDEX books_format_size")
+        old.writableDatabase.execSQL("DROP INDEX books_tree_document")
+        old.writableDatabase.version = 7
+        old.close()
+
+        Db(ctx).use { upgraded ->
+            assertEquals(9, upgraded.readableDatabase.version)
             assertEquals(id, upgraded.bookIdByTreeDocument("x", encodedDocument))
             assertNull(upgraded.bookIdByTreeDocument("other", encodedDocument))
+            assertEquals("Carroll, Lewis", upgraded.book(id)!!.authorSort)
         }
+    }
+
+    @Test fun `v8 import-only upgrade adds author sort and keeps the indexed books`() {
+        val ctx = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val old = db()
+        val doc = "root%2FAlice.epub"
+        val id = old.addBook("content://x/tree/root/document/$doc", "/p/alice.epub", "Alice", "Lewis Carroll", "epub", 100)
+        old.writableDatabase.execSQL("ALTER TABLE books DROP COLUMN author_sort")
+        old.writableDatabase.version = 8
+        old.close()
+
+        Db(ctx).use { upgraded ->
+            assertEquals(9, upgraded.readableDatabase.version)
+            assertEquals(id, upgraded.bookIdByTreeDocument("x", doc))
+            assertNull(upgraded.book(id)!!.authorSort)
+        }
+    }
+
+    @Test fun `title edits keep author sort metadata and author edits replace it with a fallback`() {
+        val d = db()
+        val id = d.addBook("content://x/alice", "/p/1.epub", "Alice", "Lewis Carroll", "epub", 100, "Carroll, Lewis")
+        d.rename(id, "Wonderland", "Lewis Carroll")
+        assertEquals("Carroll, Lewis", d.book(id)!!.authorSort)
+        d.writableDatabase.execSQL("UPDATE books SET author_sort=NULL WHERE id=?", arrayOf(id))
+        val pending = d.book(id)!!
+        d.rename(id, "Wonderland", "Lewis Carroll Jr.")
+        assertTrue(!d.fillAuthorSort(pending, "Carroll, Lewis"))
+        assertEquals("", d.book(id)!!.authorSort)
     }
 
     @Test fun `deleting a book removes its bookmarks, highlights and collection membership`() {

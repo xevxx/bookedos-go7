@@ -25,8 +25,35 @@ class EpubTest {
     @Test fun `alice has a title, an author and a cover`() {
         assertEquals("Alice's Adventures in Wonderland", alice.meta.title)
         assertEquals("Lewis Carroll", alice.meta.author)
+        assertEquals("Carroll, Lewis", alice.meta.authorSort)
         assertNotNull(alice.meta.cover)
         assertTrue(alice.meta.cover!!.size > 10_000)
+    }
+
+    @Test fun `epub 3 author sort refines the displayed creator only`() {
+        val opf = Opf.parse("""
+            <package version="3.0"><metadata>
+                <meta property="file-as" refines="#translator">Someone, Else</meta>
+                <dc:creator id="author">Ursula K. Le Guin</dc:creator>
+                <dc:creator id="translator">Else Someone</dc:creator>
+                <meta property="file-as" refines="#missing">Unrelated</meta>
+                <meta property="file-as" refines="#author"/>
+                <meta refines="#author" property="file-as"> Le Guin, Ursula K. </meta>
+            </metadata></package>
+        """.trimIndent(), "book.opf")
+        assertEquals("Ursula K. Le Guin", opf.author)
+        assertEquals("Le Guin, Ursula K.", opf.authorSort)
+    }
+
+    @Test fun `wrong or empty refinements leave no sort key`() {
+        val opf = Opf.parse("""
+            <package><metadata>
+                <dc:creator id="author">Stephen King</dc:creator>
+                <meta property="file-as" refines="#elsewhere">Other</meta>
+                <meta property="file-as" refines="#author"> </meta>
+            </metadata></package>
+        """.trimIndent(), "book.opf")
+        assertEquals("", opf.authorSort)
     }
 
     @Test fun `alice has twelve chapters plus front matter, in spine order`() {

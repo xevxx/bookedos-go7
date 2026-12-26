@@ -11,7 +11,7 @@ package com.bookedos.reader.engine.model
  */
 
 /** Title and author as the file states them (blank when it does not), and the cover picture's bytes when there is one. */
-class Meta(val title: String = "", val author: String = "", val cover: ByteArray? = null)
+class Meta(val title: String = "", val author: String = "", val cover: ByteArray? = null, val authorSort: String = "")
 
 /** Where a link or a contents entry points: a chapter and an optional element id in it, or the outside world. */
 sealed class Target {

@@ -3,6 +3,7 @@ package com.bookedos.reader.engine.epub
 
 import com.bookedos.reader.engine.html.Element
 import com.bookedos.reader.engine.html.Html
+import com.bookedos.reader.engine.html.TreeBuilder
 
 /**
  * The package document, from the Open Packaging Format 2.0.1 (sections 2.1 metadata, 2.3 manifest, 2.4 spine)
@@ -15,6 +16,7 @@ internal class Opf(
     val spine: List<Item>,
     val title: String,
     val author: String,
+    val authorSort: String,
     val coverPath: String?,
     val navPath: String?,
     val ncxPath: String?,
@@ -26,7 +28,7 @@ internal class Opf(
 
     companion object {
         fun parse(text: String, path: String): Opf {
-            val root = Html.parse(text)
+            val root = TreeBuilder(opf = true).build(text)
             val pkg = root.first("package") ?: root
 
             val items = LinkedHashMap<String, Item>()
@@ -47,7 +49,17 @@ internal class Opf(
 
             val metadata = pkg.first("metadata")
             val title = metadata?.first("title")?.text() ?: pkg.first("title")?.text() ?: ""
-            val author = metadata?.first("creator")?.text() ?: ""
+            val creator = metadata?.first("creator")
+            val author = creator?.text().orEmpty()
+            val refined = creator?.id?.let { id ->
+                metadata?.all("meta")?.firstNotNullOfOrNull { meta ->
+                    meta.text().takeIf {
+                        it.isNotBlank() && meta.attr("refines")?.trim() == "#$id" && meta.attr("property") == "file-as"
+                    }
+                }
+            }
+            val fileAs = creator?.attrs?.entries?.firstOrNull { it.key.endsWith(":file-as") }?.value?.trim()
+            val authorSort = if (author.isBlank()) "" else refined ?: fileAs.orEmpty()
 
             val coverId = metadata?.all("meta")?.firstOrNull { it.attr("name")?.trim().equals("cover", ignoreCase = true) }?.attr("content")?.trim()
             val cover = coverId?.let { items[it] }?.takeIf { it.mediaType.startsWith("image/") || it.mediaType.isEmpty() }
@@ -58,7 +70,7 @@ internal class Opf(
             val ncx = spineElement?.attr("toc")?.trim()?.let { items[it] }
                 ?: items.values.firstOrNull { it.mediaType == "application/x-dtbncx+xml" }
 
-            return Opf(path, items, spine, title, author, cover?.path, nav?.path, ncx?.path)
+            return Opf(path, items, spine, title, author, authorSort, cover?.path, nav?.path, ncx?.path)
         }
 
         /** The package path named by META-INF/container.xml (OCF section 3.5.1), or null when it names none. */

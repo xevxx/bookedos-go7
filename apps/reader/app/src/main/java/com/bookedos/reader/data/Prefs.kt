@@ -140,10 +140,18 @@ class Prefs(context: Context) {
         get() = p.getString("shelfSource", "") ?: ""
         set(v) = p.edit().putString("shelfSource", v).apply()
 
-    /** Library sort key: "recent", "title", "author", "added". */
+    /** Library sort key: "recent", "title", "author", "author_grouped", "added". */
     var librarySort: String
         get() = p.getString("librarySort", "recent") ?: "recent"
         set(v) = p.edit().putString("librarySort", v).apply()
+
+    var authorOrder: AuthorOrder
+        get() = if (p.getString("authorOrder", null) == AuthorOrder.SURNAME.key) AuthorOrder.SURNAME else AuthorOrder.DISPLAY_NAME
+        set(v) = p.edit().putString("authorOrder", v.key).apply()
+
+    var showSurnameFirst: Boolean
+        get() = p.getBoolean("showSurnameFirst", false)
+        set(v) = p.edit().putBoolean("showSurnameFirst", v).apply()
 
     /** A flash-clean of the panel every N page turns (0 = never). Ghost clearing on an e-ink panel. */
     var cleanEvery: Int
@@ -301,7 +309,20 @@ class Prefs(context: Context) {
         pending.clear(); e.apply()
     }
 
+    var openLastBookOnStartup: Boolean
+        get() = p.getBoolean("openLastBookOnStartup", false)
+        set(v) = p.edit().putBoolean("openLastBookOnStartup", v).apply()
+
     var lastBook: Long
         get() = p.getLong("lastBook", -1)
-        set(v) = p.edit().putLong("lastBook", v).apply()
+        set(v) = p.edit().apply { if (v > 0) putLong("lastBook", v) else remove("lastBook") }.apply()
+
+    /** Persist before opening, so an automatic open that crashes won't repeat on every launch. */
+    @android.annotation.SuppressLint("ApplySharedPref")
+    fun clearStartupBook(): Boolean = p.edit().remove("lastBook").commit()
+}
+
+enum class AuthorOrder(val key: String, val label: String) {
+    DISPLAY_NAME("display_name", "Display name"),
+    SURNAME("surname", "Surname"),
 }

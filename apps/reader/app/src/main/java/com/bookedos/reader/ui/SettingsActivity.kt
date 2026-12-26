@@ -13,6 +13,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import com.bookedos.reader.data.Db
+import com.bookedos.reader.data.AuthorOrder
 import com.bookedos.reader.data.Prefs
 import com.bookedos.reader.data.Typography
 import org.json.JSONObject
@@ -127,6 +128,10 @@ class SettingsActivity : Activity() {
             }.show()
         })
         box!!.addView(Design.rowRule(this))
+        box!!.addView(Design.switchRow(this, "Open last book on startup", prefs.openLastBookOnStartup, true) {
+            prefs.openLastBookOnStartup = !prefs.openLastBookOnStartup
+            build()
+        })
 
         section("Reading")
         // the rows say the size and the font plainly; the pickers show them (each size at its size, each font in its
@@ -183,6 +188,23 @@ class SettingsActivity : Activity() {
 
         // the shelf: the grid's status chips, which can be switched off (2026-09-24)
         section("Shelf")
+        box!!.addView(Design.choiceRow(this, "Author order", "", prefs.authorOrder.label, false) {
+            val orders = AuthorOrder.entries
+            Design.dialog(this).setTitle("Author order")
+                .setSingleChoiceItems(orders.map { it.label }.toTypedArray(), orders.indexOf(prefs.authorOrder)) { dialog, i ->
+                    prefs.authorOrder = orders[i]
+                    if (orders[i] == AuthorOrder.SURNAME) ShelfImports.checkAuthorSort(this)
+                    dialog.dismiss()
+                    build(inPlace = false)
+                }.show()
+        })
+        box!!.addView(Design.rowRule(this))
+        box!!.addView(Design.switchRow(this, "Show surname first", prefs.showSurnameFirst, true, "For example, Christie, Agatha") {
+            prefs.showSurnameFirst = !prefs.showSurnameFirst
+            if (prefs.showSurnameFirst) ShelfImports.checkAuthorSort(this)
+            build()
+        })
+        box!!.addView(Design.rowRule(this))
         box!!.addView(Design.switchRow(this, "Status on covers in the grid", prefs.coverStatus, true, "24% completed, unread and the like, on each cover") { prefs.coverStatus = !prefs.coverStatus; build() })
         box!!.addView(Design.rowRule(this))
 
@@ -283,6 +305,9 @@ class SettingsActivity : Activity() {
     private fun exportSettings() {
         val o = JSONObject().put("typography", JSONObject(prefs.typography.toJson())).put("cleanEvery", prefs.cleanEvery)
             .put("volumeKeys", prefs.volumeKeysTurnPages).put("tapTurns", prefs.tapTurnsPages).put("progressLine", prefs.showProgressLine).put("statusLayout", JSONObject(prefs.statusLayout.toJson())).put("libraryView", prefs.libraryView).put("librarySort", prefs.librarySort)
+            .put("openLastBookOnStartup", prefs.openLastBookOnStartup)
+            .put("authorOrder", prefs.authorOrder.key)
+            .put("showSurnameFirst", prefs.showSurnameFirst)
         val f = File(File(cacheDir, "export").also { it.mkdirs() }, "reader-settings.json"); f.writeText(o.toString(2))
         share(f, "application/json", "Export settings")
     }

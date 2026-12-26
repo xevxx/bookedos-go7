@@ -34,6 +34,7 @@ class ReflowBook(doc: Doc, override val path: String, override val format: Strin
     override val isReflowable = true
     override val title: String get() = doc.meta.title
     override val author: String get() = doc.meta.author
+    override val authorSort: String get() = doc.meta.authorSort
     override var pixelsPerPoint = 340f / 72f
 
     private var publisher = publisherStyles

@@ -40,6 +40,7 @@ interface Book {
     val isReflowable: Boolean
     val title: String
     val author: String
+    val authorSort: String get() = ""
 
     /** Pixels per point at which pages are rendered: the panel's own density, so an 11 pt em is 11 pt on the glass. */
     var pixelsPerPoint: Float

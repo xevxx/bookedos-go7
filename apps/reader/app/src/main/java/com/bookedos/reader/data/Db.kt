@@ -30,7 +30,7 @@ private const val CATALOGS = "CREATE TABLE IF NOT EXISTS catalogs (id INTEGER PR
 private const val TREE_URI = "uri GLOB 'content://*/tree/*/document/*'"
 private const val TREE_DOCUMENT = "substr(uri, instr(uri, '/document/') + length('/document/'))"
 
-class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reader.db", null, 8) {
+class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reader.db", null, 9) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE books (
@@ -51,7 +51,8 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
             typography TEXT NOT NULL DEFAULT '',
             pdf_view TEXT NOT NULL DEFAULT '',
             anchor TEXT NOT NULL DEFAULT '',
-            text_chars INTEGER NOT NULL DEFAULT 0)""")
+            text_chars INTEGER NOT NULL DEFAULT 0,
+            author_sort TEXT)""")
         db.execSQL("""CREATE TABLE bookmarks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             book INTEGER NOT NULL,
@@ -90,7 +91,15 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
             db.execSQL("ALTER TABLE highlights ADD COLUMN pages INTEGER NOT NULL DEFAULT 0")
         }
         if (oldVersion < 6) db.execSQL(PLUGIN_BOOKS)
-        if (oldVersion < 8) createImportIndexes(db)
+        if (oldVersion < 9 && !hasAuthorSort(db)) db.execSQL("ALTER TABLE books ADD COLUMN author_sort TEXT")
+        if (oldVersion < 8 && newVersion >= 8) createImportIndexes(db)
+    }
+
+    // Some test builds at versions 7 and 8 already recorded author sort metadata.
+    private fun hasAuthorSort(db: SQLiteDatabase): Boolean = db.rawQuery("PRAGMA table_info(books)", null).use { columns ->
+        val name = columns.getColumnIndexOrThrow("name")
+        while (columns.moveToNext()) if (columns.getString(name) == "author_sort") return@use true
+        false
     }
 
     private fun createImportIndexes(db: SQLiteDatabase) {
@@ -119,14 +128,15 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
         val format: String, val size: Long, val added: Long, var opened: Long,
         var page: Int, var pageCount: Int, var token: Long, var progress: Float, var finished: Boolean,
         var typography: String, var pdfView: String, var anchor: String = "", var textChars: Int = 0,
+        val authorSort: String? = null,
     )
 
     private fun Cursor.book() = Book(
         getLong(0), getString(1), getString(2), getString(3), getString(4), getString(5), getLong(6), getLong(7),
-        getLong(8), getInt(9), getInt(10), getLong(11), getFloat(12), getInt(13) != 0, getString(14), getString(15), getString(16), getInt(17),
+        getLong(8), getInt(9), getInt(10), getLong(11), getFloat(12), getInt(13) != 0, getString(14), getString(15), getString(16), getInt(17), getString(18),
     )
     private val bookCols = arrayOf("id", "uri", "path", "title", "author", "format", "size", "added", "opened",
-        "page", "page_count", "token", "progress", "finished", "typography", "pdf_view", "anchor", "text_chars")
+        "page", "page_count", "token", "progress", "finished", "typography", "pdf_view", "anchor", "text_chars", "author_sort")
 
     fun books(order: String = "opened DESC, added DESC", where: String? = null, args: Array<String>? = null): List<Book> =
         readableDatabase.query("books", bookCols, where, args, null, null, order).use { c ->
@@ -143,6 +153,11 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
         buildSet { while (c.moveToNext()) add(c.getString(0)) }
     }
 
+    /** Author spellings and sort keys shared across collections, in the same order as the whole shelf. */
+    internal fun bookAuthorNames(): Set<Pair<String, String>> = readableDatabase.rawQuery(
+        "SELECT author, author_sort FROM books ORDER BY opened DESC, added DESC", null
+    ).use { c -> buildSet { while (c.moveToNext()) add(c.getString(0) to c.getString(1).orEmpty()) } }
+
     internal fun bookIdByUri(uri: String): Long? = readableDatabase.rawQuery("SELECT id FROM books WHERE uri=?", arrayOf(uri))
         .use { if (it.moveToFirst()) it.getLong(0) else null }
 
@@ -157,11 +172,19 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
 
     fun search(q: String): List<Book> = books(where = "title LIKE ? OR author LIKE ?", args = arrayOf("%$q%", "%$q%"))
 
-    fun addBook(uri: String, path: String, title: String, author: String, format: String, size: Long): Long =
+    fun addBook(uri: String, path: String, title: String, author: String, format: String, size: Long, authorSort: String = ""): Long =
         writableDatabase.insertWithOnConflict("books", null, ContentValues().apply {
             put("uri", uri); put("path", path); put("title", title); put("author", author)
             put("format", format); put("size", size); put("added", System.currentTimeMillis())
+            put("author_sort", authorSort)
         }, SQLiteDatabase.CONFLICT_IGNORE)
+
+    fun epubsWithoutAuthorSort(): List<Book> = books(order = "id", where = "format = 'epub' AND author_sort IS NULL")
+
+    /** Only fill in a still-pending record. A concurrent rename or removal wins. */
+    fun fillAuthorSort(book: Book, authorSort: String): Boolean =
+        writableDatabase.update("books", ContentValues().apply { put("author_sort", authorSort) },
+            "id=? AND path=? AND author=? AND author_sort IS NULL", arrayOf(book.id.toString(), book.path, book.author)) > 0
 
     fun saveTextChars(id: Long, n: Int) {
         writableDatabase.update("books", ContentValues().apply { put("text_chars", n) }, "id=?", arrayOf(id.toString()))
@@ -192,7 +215,10 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
     }
 
     fun rename(id: Long, title: String, author: String) {
-        writableDatabase.update("books", ContentValues().apply { put("title", title); put("author", author) }, "id=?", arrayOf(id.toString()))
+        writableDatabase.execSQL(
+            "UPDATE books SET title=?, author_sort=CASE WHEN author=? THEN author_sort ELSE '' END, author=? WHERE id=?",
+            arrayOf<Any>(title, author, author, id),
+        )
     }
 
     fun deleteBook(id: Long) {
@@ -223,10 +249,29 @@ class Db(context: Context) : SQLiteOpenHelper(context.applicationContext, "reade
         return books("opened DESC, added DESC", "id IN (${ends.keys.joinToString(",")})", null).map { it to (ends[it.id] ?: 0L) }
     }
 
+    internal data class PluginLoan(val book: Long, val ref: String, val ends: Long)
+
+    /** The shelf only needs the plugin metadata here. It loads the displayed book records separately. */
+    internal fun pluginLoans(plugin: String, collection: Long?): List<PluginLoan> {
+        val select = "SELECT p.book, p.ref, p.ends FROM plugin_books p"
+        val (sql, args) = if (collection == null) {
+            "$select JOIN books b ON b.id=p.book WHERE p.plugin=?" to arrayOf(plugin)
+        } else {
+            "$select JOIN collection_books cb ON cb.book=p.book WHERE cb.collection=? AND p.plugin=?" to arrayOf(collection.toString(), plugin)
+        }
+        return readableDatabase.rawQuery(sql, args).use { c ->
+            buildList { while (c.moveToNext()) add(PluginLoan(c.getLong(0), c.getString(1), c.getLong(2))) }
+        }
+    }
+
     /** The reference [book] has with the plugin that brought it in, if one did. */
     fun pluginRef(book: Long): String? =
         readableDatabase.query("plugin_books", arrayOf("ref"), "book=?", arrayOf(book.toString()), null, null, null)
             .use { if (it.moveToFirst()) it.getString(0) else null }
+
+    fun pluginLoanEnd(book: Long, plugin: String): Long =
+        readableDatabase.query("plugin_books", arrayOf("ends"), "book=? AND plugin=?", arrayOf(book.toString(), plugin), null, null, null)
+            .use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
     /** The book [plugin] brought in as [ref], if it is still in the library. */
     fun pluginBook(plugin: String, ref: String): Long? =

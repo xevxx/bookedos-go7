@@ -70,7 +70,7 @@ class Element internal constructor(val name: String, val attrs: Map<String, Stri
     }
 }
 
-internal class TreeBuilder : HtmlTokenizer.Sink {
+internal class TreeBuilder(private val opf: Boolean = false) : HtmlTokenizer.Sink {
     val root = Element("#root", emptyMap())
     private val open = ArrayList<Element>().apply { add(root) }
     private var brJustOpened = false   // the last token was a `<br>` start tag, so a `</br>` right after it is its XHTML end tag
@@ -97,7 +97,9 @@ internal class TreeBuilder : HtmlTokenizer.Sink {
         }
         val element = Element(name, attrs)
         open.last().add(element)
-        if (!selfClosing && name !in VOID) open.add(element)
+        // EPUB 3 package refinements carry text inside meta, unlike HTML's void meta tag.
+        val opfRefinement = opf && name == "meta" && open.last().local == "metadata" && attrs["property"] == "file-as"
+        if (!selfClosing && (name !in VOID || opfRefinement)) open.add(element)
     }
 
     override fun end(name: String) {

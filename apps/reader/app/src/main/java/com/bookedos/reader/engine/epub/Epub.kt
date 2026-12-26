@@ -36,12 +36,22 @@ object Epub {
         }
     }
 
-    private fun read(zip: ZipFile, file: File, publisherStyles: Boolean): Doc {
-        val entries = ZipEntries(zip)
+    /** Reads the package alone for books imported before the shelf stored author sort metadata. */
+    internal fun authorMetadata(file: File): Pair<String, String> = ZipFile(file).use { zip ->
+        val opf = readPackage(ZipEntries(zip))
+        opf.author to opf.authorSort
+    }
+
+    private fun readPackage(entries: ZipEntries): Opf {
         val container = entries.text("META-INF/container.xml") ?: throw EngineException("not an EPUB: no container.xml")
         val opfPath = Opf.pathFromContainer(container) ?: throw EngineException("not an EPUB: container.xml names no package file")
         val opfText = entries.text(opfPath) ?: throw EngineException("not an EPUB: the package file $opfPath is missing")
-        val opf = Opf.parse(opfText, opfPath)
+        return Opf.parse(opfText, opfPath)
+    }
+
+    private fun read(zip: ZipFile, file: File, publisherStyles: Boolean): Doc {
+        val entries = ZipEntries(zip)
+        val opf = readPackage(entries)
         if (opf.spine.isEmpty()) throw EngineException("not an EPUB: the package has no reading order (empty spine)")
 
         val index = HashMap<String, Int>()
@@ -70,7 +80,7 @@ object Epub {
         if (toc.isEmpty()) toc = opf.ncxPath?.let { path -> entries.text(path)?.let { Toc.fromNcx(it, path, chapterAt) } } ?: emptyList()
 
         val cover = opf.coverPath?.let { entries.bytes(it) }
-        return Doc(chapters, Meta(opf.title, opf.author, cover), toc, ZipResources(file, opf.dir))
+        return Doc(chapters, Meta(opf.title, opf.author, cover, opf.authorSort), toc, ZipResources(file, opf.dir))
     }
 
     /** Where an `a href` in the chapter at [fromPath] (spine position [chapter]) leads; null when it leads nowhere we can show. */

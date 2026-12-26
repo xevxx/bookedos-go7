@@ -13,7 +13,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
+import com.bookedos.reader.data.AuthorOrder
 import com.bookedos.reader.data.Db
 import com.bookedos.reader.data.Grants
 import com.bookedos.reader.data.Importer
@@ -52,7 +52,8 @@ class LibraryActivity : Activity() {
     private lateinit var prefs: Prefs
     private lateinit var importer: Importer
     private lateinit var body: LinearLayout
-    private lateinit var scroll: ScrollView
+    private lateinit var scroll: InkScroll
+    private lateinit var groupedScroll: GroupedShelf
     private lateinit var searchField: EditText
     private lateinit var statusLine: android.widget.TextView
     /** The progress line and the rule over it, at the foot of the screen; gone while there is nothing to say. */
@@ -61,12 +62,15 @@ class LibraryActivity : Activity() {
     private lateinit var viewSlot: FrameLayout
     private var collection: Long = -1
     private var query = ""
+    private val expandedAuthors = HashSet<String>()
     /** The palette this screen was built in: Settings (or the reading screen's Text panel) can change it underneath. */
     private var builtDark = false
     /** Everything on the shelf, in the order in force, before the search: a keystroke filters these, no query. */
     private var shelfItems: List<ShelfItem> = emptyList()
     /** Libby's holds, in Libby's order: the section under the books. */
     private var shelfHolds: List<ShelfItem> = emptyList()
+    private var authorLabels: Map<String, String> = emptyMap()
+    private var authorAliases: Map<String, List<String>> = emptyMap()
     private var shelfCols: List<Db.Collection> = emptyList()
     /** How many of each source there are, for the filter's menu. */
     private var counts: Map<Source, Int> = emptyMap()
@@ -91,6 +95,7 @@ class LibraryActivity : Activity() {
         Design.setDark(builtDark)
         db = Db.of(this); prefs = Prefs(this); importer = Importer(this, db)
         collection = savedInstanceState?.getLong(KEY_COLLECTION, -1L) ?: -1L
+        savedInstanceState?.getStringArrayList(KEY_EXPANDED_AUTHORS)?.let(expandedAuthors::addAll)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Design.PAPER) }
         Eink.insetForStatusBar(root)
 
@@ -132,7 +137,12 @@ class LibraryActivity : Activity() {
 
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll = InkScroll(this).apply { addView(body); layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f); isVerticalScrollBarEnabled = false }
-        root.addView(scroll)
+        groupedScroll = GroupedShelf(this)
+        root.addView(FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(groupedScroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        })
 
         // no bar at the foot any more (Add books is beside the search, the folder and the catalogs are in it): only the
         // progress line, when there is one
@@ -158,6 +168,21 @@ class LibraryActivity : Activity() {
         // itself and root can write there (it is the app's private storage), so it needs no switch: with nothing in
         // the folder this does nothing. It used to be tied to debuggable builds, which the device no longer runs.
         ShelfImports.addInbox(this)
+        if (savedInstanceState == null && isTaskRoot && intent?.action == Intent.ACTION_MAIN &&
+            intent.hasCategory(Intent.CATEGORY_LAUNCHER)
+        ) openStartupBook()
+    }
+
+    private fun openStartupBook() {
+        if (!prefs.openLastBookOnStartup) return
+        val id = prefs.lastBook
+        if (id <= 0 || !prefs.clearStartupBook()) return
+        val book = db.book(id) ?: return
+        val file = File(book.path)
+        if (!file.isFile || !file.canRead()) return
+        val ends = db.pluginLoanEnd(id, LibbyPlugin.id)
+        if (ends > 0 && ends <= LibbyPlugin.now()) return
+        ReaderActivity.open(this, id, startup = true)
     }
 
     override fun onResume() {
@@ -171,6 +196,7 @@ class LibraryActivity : Activity() {
         ShelfImports.attach(this)                  // the shelf in front: an import's result is said here
         libbyNow()
         refresh()
+        if (prefs.authorOrder == AuthorOrder.SURNAME || prefs.showSurnameFirst) ShelfImports.checkAuthorSort(this)
         libby?.resumed()
         // the app has just been opened (not a return from one of its own screens): what is done once each time
         if (AppOpens.take(OPENED)) opened()
@@ -183,7 +209,11 @@ class LibraryActivity : Activity() {
      */
     private fun opened() = ShelfImports.checkFolders(this)
 
-    override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); outState.putLong(KEY_COLLECTION, collection) }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(KEY_COLLECTION, collection)
+        outState.putStringArrayList(KEY_EXPANDED_AUTHORS, ArrayList(expandedAuthors))
+    }
 
     /** A Libby download's progress or its end, from the reader running it unseen: the shelf drawn again (its line). */
     private val downloadSeen: () -> Unit = { runOnUiThread { if (!isDestroyed) refresh() } }
@@ -329,20 +359,52 @@ class LibraryActivity : Activity() {
 
     /** The shelf read again and drawn: the books, Libby's loans and holds, the collections, the order in force. */
     private fun refresh() {
-        body.removeAllViews()
         shelfCols = collections()
-        val books = if (collection >= 0) db.booksIn(collection) else db.books()
-        val libbyEnds = db.pluginBooks(LibbyPlugin.id).associate { (b, ends) -> b.id to ends }
-        val libbyShelf = if (collection < 0) libby?.current() else null
-        val downloaded = if (libbyShelf == null) emptySet() else libbyEnds.keys.mapNotNullTo(HashSet()) { db.pluginRef(it) }
-        val store = if (libbyShelf == null) null else LibbyStore(this)
-        val all = ShelfList.items(books, libbyEnds, libbyShelf?.loans.orEmpty(), downloaded, { store?.openedAt(it) ?: 0L }, { store?.readPercent(it) ?: -1 }, { id -> offlineState(store?.offline(id), com.bookedos.reader.plugin.libby.LibbyDownloadActivity.progress[id]) })
-        val holds = libbyShelf?.holds.orEmpty().map { ShelfItem.LibbyHold(it) }
-        // the books, as the heading counts them (a hold is not one yet)
-        counts = all.groupingBy { it.source }.eachCount()
+        val sort = prefs.librarySort
+        val order = prefs.authorOrder
+        val authorSort = order == AuthorOrder.SURNAME && sort.startsWith("author")
+        val showSurname = prefs.showSurnameFirst
+        val grouped = sort == "author_grouped"
+        val useLibraryAuthors = authorSort || showSurname || grouped
+        val selected = collection.takeIf { it >= 0 }
+        val books = if (selected == null) db.books() else db.booksIn(selected)
+        val libbyShelf = if (selected == null || useLibraryAuthors) libby?.current() else null
+        val pluginLoans = db.pluginLoans(LibbyPlugin.id, if (libbyShelf == null) selected else null)
+        val libbyEnds = pluginLoans.associate { it.book to it.ends }
+        val downloaded = if (libbyShelf == null) emptySet() else pluginLoans.mapTo(HashSet()) { it.ref }
+        val store = if (selected == null && libbyShelf != null) LibbyStore(this) else null
+        val visible = ShelfList.items(books, libbyEnds, if (selected == null) libbyShelf?.loans.orEmpty() else emptyList(),
+            downloaded, { store?.openedAt(it) ?: 0L }, { store?.readPercent(it) ?: -1 },
+            { id -> offlineState(store?.offline(id), com.bookedos.reader.plugin.libby.LibbyDownloadActivity.progress[id]) })
+        val holds = if (selected == null) libbyShelf?.holds.orEmpty().map { ShelfItem.LibbyHold(it) } else emptyList()
+        val collectionAuthors = if (selected != null && useLibraryAuthors) {
+            visible.mapTo(HashSet()) { ShelfList.authorGroupKey(it.author) }
+        } else emptySet()
+        val authorNames = when {
+            !useLibraryAuthors -> emptySet()
+            selected == null -> ShelfList.authorNames(visible)
+            collectionAuthors.isEmpty() -> emptySet()
+            else -> {
+                val loanAuthors = libbyShelf?.loans.orEmpty().asSequence()
+                    .filter { "${it.cardId}/${it.info.id}" !in downloaded }.map { it.info.author to "" }
+                (db.bookAuthorNames().asSequence() + loanAuthors)
+                    .filterTo(LinkedHashSet()) { ShelfList.authorGroupKey(it.first) in collectionAuthors }
+            }
+        }
+        // Count the books in this collection before applying the source filter.
+        counts = visible.groupingBy { it.source }.eachCount()
         val source = Source.byKey(prefs.shelfSource)
-        shelfItems = ShelfList.sorted(all.filter { source == null || it.source == source }, prefs.librarySort)
+        val authorKeys = if (authorSort) ShelfList.authorSortKeys(authorNames) else emptyMap()
+        shelfItems = ShelfList.sorted(visible.filter { source == null || it.source == source }, sort, order, authorKeys)
         shelfHolds = holds.filter { source == null || it.source == source }
+        authorLabels = if (showSurname) {
+            val holdAuthors = libbyShelf?.holds.orEmpty().asSequence().map { it.info.author }
+                .filter { selected == null || ShelfList.authorGroupKey(it) in collectionAuthors }
+            ShelfList.surnameFirstLabels(authorNames + holdAuthors.map { it to "" })
+        } else emptyMap()
+        authorAliases = if (grouped) {
+            authorNames.map { it.first }.distinct().groupBy(ShelfList::authorGroupKey)
+        } else emptyMap()
         drawShelf()
         showLine()
     }
@@ -356,10 +418,13 @@ class LibraryActivity : Activity() {
         if (q == query) return
         query = q
         if ((query.isEmpty() to (matching(shelfItems) + matching(shelfHolds)).map { it.key }) == drawnKey) return
-        body.removeAllViews(); drawShelf(); redrawn()
+        if (prefs.librarySort == "author_grouped") scrollTop()
+        drawShelf(); redrawn()
     }
 
-    private fun matching(items: List<ShelfItem>) = ShelfList.matching(items, query)
+    private fun matching(items: List<ShelfItem>) = ShelfList.matching(items, query, authorLabels, authorAliases)
+
+    private fun displayedAuthor(item: ShelfItem): String = authorLabels[item.author] ?: item.author
 
     /** The body, from what the shelf last read ([refresh]) and the search in force. */
     private fun drawShelf() {
@@ -367,12 +432,18 @@ class LibraryActivity : Activity() {
         val cols = shelfCols
         val items = matching(shelfItems); val holds = matching(shelfHolds)
         drawnKey = query.isEmpty() to (items + holds).map { it.key }
-        if (cols.isNotEmpty() || collection >= 0) body.addView(chipRow(cols))
+        val grouped = prefs.librarySort == "author_grouped"
+        scroll.visibility = if (grouped) View.GONE else View.VISIBLE
+        groupedScroll.visibility = if (grouped) View.VISIBLE else View.GONE
+        body.removeAllViews()
+        val rows = ArrayList<() -> View>()
+        fun row(view: () -> View) { if (grouped) rows.add(view) else body.addView(view()) }
+        if (cols.isNotEmpty() || collection >= 0) row { chipRow(cols) }
         val source = Source.byKey(prefs.shelfSource)
         val collectionName = if (collection >= 0) cols.firstOrNull { it.id == collection }?.name ?: "Collection" else null
+        row { libraryHeading(collectionName ?: heading(source, items.size)) }
         if (items.isEmpty() && holds.isEmpty()) {
-            body.addView(libraryHeading(collectionName ?: heading(source, 0)))
-            body.addView(LinearLayout(this).apply {
+            row { LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(Design.dp(context, 40f), Design.dp(context, 64f), Design.dp(context, 40f), 0)
                 addView(Design.IconButton(context, Design.Icon.BOOK, 40f, 56f, 56f).apply { isClickable = false; isEnabled = false })
                 val (what, how) = when {
@@ -384,42 +455,100 @@ class LibraryActivity : Activity() {
                 }
                 addView(Design.text(context, what, 17f, 500).apply { setPadding(0, Design.dp(context, 16f), 0, Design.dp(context, 6f)); gravity = Gravity.CENTER })
                 if (how != null) addView(Design.text(context, how, 13.5f, 400, Design.INK).apply { gravity = Gravity.CENTER; setLineSpacing(0f, 1.3f) })
-            })
-            return
+            } }
+        } else {
+            if (grouped) addAuthorGroups(items, rows) else addItems(items)
+            if (holds.isNotEmpty()) {
+                row { Design.sectionLabel(this, "On hold  ·  ${holds.size}") }
+                if (grouped) addItemRows(holds, rows) else addItems(holds)
+            }
+            row { View(this).apply { layoutParams = LinearLayout.LayoutParams(1, Design.dp(context, 24f)) } }
         }
-        // no Continue card (2026-10-20): the Last read sort puts the current book first
-        body.addView(libraryHeading(collectionName ?: heading(source, items.size)))
-        addItems(items)
-        if (holds.isNotEmpty()) {
-            body.addView(Design.sectionLabel(this, "On hold  ·  ${holds.size}"))
-            addItems(holds)
-        }
-        body.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, Design.dp(context, 24f)) })
+        groupedScroll.show(rows)
     }
 
     /** "Library  ·  12 books", or with a source chosen, "Libby  ·  3 books". */
     private fun heading(source: Source?, n: Int) = "${source?.label ?: "Library"}  ·  $n book${if (n == 1) "" else "s"}"
 
-    /** [items] in the view in force: rows, covers two to a row, or lines of text. */
-    private fun addItems(items: List<ShelfItem>) {
+    private fun addAuthorGroups(items: List<ShelfItem>, rows: MutableList<() -> View>) {
+        val searching = query.isNotEmpty()
+        for ((key, books) in items.groupBy { ShelfList.authorGroupKey(it.author) }) {
+            val name = books.first().author
+            val displayName = if (ShelfList.authorKey(name) == key) name else {
+                authorAliases[key]?.firstOrNull { ShelfList.authorKey(it) == key } ?: name
+            }
+            val label = ShelfList.authorLabel(authorLabels[displayName] ?: displayName).ifEmpty { "Unknown author" }
+            val open = searching || key in expandedAuthors
+            rows.add { authorHeading(key, label, books.size, open, searching) }
+            if (open) addItemRows(books, rows)
+        }
+    }
+
+    private fun authorHeading(key: String, label: String, count: Int, open: Boolean, searching: Boolean): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val chevron = ImageView(context).apply {
+                val size = Design.dp(context, 20f)
+                setImageDrawable(Design.IconDrawable(Design.Icon.CHEVRON_DOWN, size, Design.INK))
+                layoutParams = LinearLayout.LayoutParams(size, size)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            val heading = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = Design.dp(context, Design.TAP_DP)
+                val pad = Design.dp(context, 20f)
+                setPadding(pad, 0, pad, 0)
+                contentDescription = "$label, $count book${if (count == 1) "" else "s"}"
+                isAccessibilityHeading = true
+                stateDescription = if (open) "Expanded" else "Collapsed"
+                addView(Design.text(context, "$label ($count)", 15.5f, 500).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setPadding(0, Design.dp(context, 8f), Design.dp(context, 8f), Design.dp(context, 8f))
+                })
+                addView(chevron)
+            }
+            chevron.rotation = if (open) 0f else -90f
+            if (!searching) heading.setOnClickListener {
+                if (!expandedAuthors.add(key)) expandedAuthors.remove(key)
+                drawShelf()
+                redrawn()
+            }
+            addView(heading)
+            addView(Design.rowRule(context))
+        }
+
+    /** Each grid row or book can be attached independently as it comes into view. */
+    private fun addItemRows(items: List<ShelfItem>, rows: MutableList<() -> View>) {
         when (prefs.libraryView) {
             "grid" -> {
-                val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(Design.dp(context, 20f), Design.dp(context, 4f), Design.dp(context, 20f), Design.dp(context, 4f)) }
-                items.chunked(GRID_COLUMNS).forEach { pair ->
-                    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = Design.dp(context, 22f) } }
-                    for (i in 0 until GRID_COLUMNS) {
-                        val it = pair.getOrNull(i)
-                        val cell = if (it != null) gridCell(it) else View(this)
-                        cell.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i > 0) leftMargin = Design.dp(this@LibraryActivity, GRID_GAP_DP) }
-                        row.addView(cell)
-                    }
-                    grid.addView(row)
+                val groups = items.chunked(GRID_COLUMNS)
+                groups.forEachIndexed { index, books ->
+                    rows.add { gridRow(books, if (index == 0) 4f else 0f, if (index == groups.lastIndex) 26f else 22f) }
                 }
-                body.addView(grid)
             }
-            "compact" -> items.forEach { body.addView(compactRow(it)) }
-            else -> items.forEach { body.addView(listRow(it)) }
+            "compact" -> items.forEach { item -> rows.add { compactRow(item) } }
+            else -> items.forEach { item -> rows.add { listRow(item) } }
         }
+    }
+
+    private fun gridRow(books: List<ShelfItem>, top: Float, bottom: Float) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        setPadding(Design.dp(context, 20f), Design.dp(context, top), Design.dp(context, 20f), Design.dp(context, bottom))
+        for (i in 0 until GRID_COLUMNS) {
+            val cell = books.getOrNull(i)?.let(::gridCell) ?: View(this@LibraryActivity)
+            cell.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i > 0) leftMargin = Design.dp(context, GRID_GAP_DP)
+            }
+            addView(cell)
+        }
+    }
+
+    private fun addItems(items: List<ShelfItem>) {
+        val rows = ArrayList<() -> View>()
+        addItemRows(items, rows)
+        rows.forEach { body.addView(it()) }
     }
 
     private fun collections() = db.collections()
@@ -439,7 +568,10 @@ class LibraryActivity : Activity() {
         addView(row)
     }
 
-    private fun scrollTop() = scroll.scrollTo(0, 0)
+    private fun scrollTop() {
+        scroll.scrollTo(0, 0)
+        groupedScroll.scrollToPosition(0)
+    }
 
     // ------------------------------------------------------------------ one item
 
@@ -541,7 +673,8 @@ class LibraryActivity : Activity() {
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 addView(Design.text(context, item.title, if (big) 17f else 15.5f, 500).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
-                if (item.author.isNotEmpty()) addView(Design.text(context, item.author, 13f, 400, Design.INK).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, Design.dp(context, 3f), 0, 0) })
+                val author = displayedAuthor(item)
+                if (author.isNotEmpty()) addView(Design.text(context, author, 13f, 400, Design.INK).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, Design.dp(context, 3f), 0, 0) })
                 addView(Design.text(context, detail(item), 12.5f, 400, Design.INK).apply { setPadding(0, Design.dp(context, 3f), 0, 0); setLineSpacing(0f, 1.2f) })
             })
             addView(ImageView(context).apply { setImageDrawable(Design.IconDrawable(Design.Icon.CHEVRON_RIGHT, Design.dp(context, 20f), Design.TERTIARY)); layoutParams = LinearLayout.LayoutParams(Design.dp(context, 20f), Design.dp(context, 20f)) })
@@ -556,7 +689,8 @@ class LibraryActivity : Activity() {
         val chips = prefs.coverStatus
         addView(itemCover(item, null, if (chips) ShelfList.chip(item) else null))
         addView(Design.text(context, item.title, 15f, 500).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, Design.dp(context, 8f), 0, 0); setLineSpacing(0f, 1.1f) })
-        if (item.author.isNotEmpty()) addView(Design.text(context, item.author, 13f, 400, Design.INK).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, Design.dp(context, 3f), 0, 0) })
+        val author = displayedAuthor(item)
+        if (author.isNotEmpty()) addView(Design.text(context, author, 13f, 400, Design.INK).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, Design.dp(context, 3f), 0, 0) })
         addView(Design.text(context, ShelfList.gridLines(item, chips), 12.5f, 400, Design.INK).apply { maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, Design.dp(context, 4f), 0, 0); setLineSpacing(0f, 1.2f) })
     }
 
@@ -575,7 +709,7 @@ class LibraryActivity : Activity() {
                 addView(Design.text(context, item.title, 15.5f, 500).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
                 ShelfList.badge(item)?.let { addView(Design.text(context, it, 13f, 500, Design.INK).apply { maxLines = 1; setPadding(Design.dp(context, 12f), 0, 0, 0) }) }
             })
-            addView(Design.text(context, ShelfList.compactLine(item), 12.5f, 400, Design.INK).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, Design.dp(context, 4f), 0, 0) })
+            addView(Design.text(context, ShelfList.compactLine(item, authorLabel = displayedAuthor(item)), 12.5f, 400, Design.INK).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, Design.dp(context, 4f), 0, 0) })
         })
         addView(Design.rowRule(context))
     }
@@ -597,7 +731,7 @@ class LibraryActivity : Activity() {
      */
     private fun actions(v: View, item: ShelfItem) {
         v.isClickable = true
-        v.contentDescription = listOfNotNull(item.title, item.author.ifBlank { null }, detail(item)).joinToString(", ")
+        v.contentDescription = listOfNotNull(item.title, displayedAuthor(item).ifBlank { null }, detail(item)).joinToString(", ")
         when (item) {
             is ShelfItem.Book -> { v.setOnClickListener { ReaderActivity.open(this, item.book.id) }; v.setOnLongClickListener { bookMenu(item); true } }
             is ShelfItem.LibbyLoan -> {
@@ -875,6 +1009,14 @@ class LibraryActivity : Activity() {
     /** An import has ended: its line goes, and the shelf is read again with the books it brought. */
     internal fun importEnded() { refresh(); redrawn() }
 
+    internal fun authorSortUpdated() {
+        val sortedBySurname = prefs.authorOrder == AuthorOrder.SURNAME && prefs.librarySort.startsWith("author")
+        if ((sortedBySurname || prefs.showSurnameFirst) && com.bookedos.reader.epd.InFront.resumed(this)) {
+            refresh()
+            redrawn()
+        }
+    }
+
     companion object {
         /** How long after the shelf comes back a redraw of it is painted whole, with its clean (Libby's check answers in about 0.7 s). */
         const val RETURN_REDRAW_MS = 4000L
@@ -903,14 +1045,15 @@ class LibraryActivity : Activity() {
         /** The band at the foot that a progress line coming or going changes: the line, the rule over it, and the edge of the shelf it moves. */
         private const val LINE_BAND_DP = 72f
         private const val KEY_COLLECTION = "collection"
+        private const val KEY_EXPANDED_AUTHORS = "expandedAuthors"
         /**
          * The grid: three covers to a row, each far larger than a row's in the list, with its details under it (the owner,
          * 2026-09-24: "larger thumbnails of book art ... with details"). Two to a row showed a row and a half a screen.
          */
         private const val GRID_COLUMNS = 3
         private const val GRID_GAP_DP = 16f
-        val SORT_KEYS = listOf("recent", "title", "author", "added")
-        val SORT_LABELS = listOf("Last read", "Title", "Author", "Date added")
+        val SORT_KEYS = listOf("recent", "title", "author", "author_grouped", "added")
+        val SORT_LABELS = listOf("Last read", "Title", "Author", "Author (grouped)", "Date added")
         val VIEW_LABELS = listOf("List", "Grid", "Compact")
         val VIEW_ICONS = listOf(Design.Icon.VIEW_LIST, Design.Icon.VIEW_GRID, Design.Icon.VIEW_COMPACT)
     }
@@ -964,6 +1107,28 @@ internal object ShelfImports {
     fun attach(s: LibraryActivity) {
         own(s)
         shelves.remove(s); shelves.add(s); lastShelf = s
+    }
+
+    private var authorSortChecked = false
+
+    /** At most one pass per process. Pending rows left by an interrupted pass are picked up on the next launch. */
+    fun checkAuthorSort(s: Activity) {
+        own(s)
+        if (authorSortChecked) return
+        authorSortChecked = true
+        val application = s.application
+        Thread({
+            val result = runCatching { Importer(application, Db.of(application)).fillExistingAuthorSorts() }
+            onMain {
+                if (app !== application) return@onMain
+                result.onSuccess { changed ->
+                    if (changed) shelves.filter { !it.isFinishing && !it.isDestroyed }.forEach { it.authorSortUpdated() }
+                }.onFailure {
+                    authorSortChecked = false
+                    android.util.Log.w("Reader", "Could not fill author sort metadata", it)
+                }
+            }
+        }, "reader-author-sort").start()
     }
 
     /**
@@ -1223,6 +1388,7 @@ internal object ShelfImports {
     private fun own(s: Activity) {
         val a = s.application
         if (a === app) return
+        authorSortChecked = false
         current?.stopped = true
         app = a; current = null; waiting.clear(); shelves.clear(); lastShelf = null; line = null; checkOwed = false
     }

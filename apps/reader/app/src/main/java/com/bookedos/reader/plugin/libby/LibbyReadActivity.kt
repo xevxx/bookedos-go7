@@ -305,8 +305,13 @@ open class LibbyReadActivity : Activity(), com.bookedos.reader.ui.ScreenCleans.C
         override fun onReceive(c: Context?, i: Intent?) { val code = i?.getStringExtra("js") ?: return; if (::web.isInitialized && !webGone) js(code) { r -> Log.i(TAG, "js probe: $r") } }
     } else null }
 
+    private fun rememberLastBook() {
+        if (skinned && !unseen && !isFinishing && prefs.lastBook > 0) prefs.lastBook = -1
+    }
+
     override fun onResume() {
         super.onResume()
+        rememberLastBook()
         jsProbe?.let { runCatching { registerReceiver(it, android.content.IntentFilter("com.bookedos.reader.LIBBY_JS"), Context.RECEIVER_EXPORTED) } }
         // the reading opt-ins (Settings), as on the reading screen: the screen kept on from now, Do Not Disturb while in front
         if (!isFinishing && !unseen) { pageOn.touched(); Quiet.reading(this) }
@@ -529,6 +534,7 @@ open class LibbyReadActivity : Activity(), com.bookedos.reader.ui.ScreenCleans.C
                         withMarks { _, _ -> }; main.postDelayed({ if (!isFinishing) withMarks { _, _ -> } }, MARKS_SYNC_MS)
                         openingCard?.let { (it.parent as? ViewGroup)?.removeView(it) }; openingCard = null   // the page comes in in its place
                         root.setBackgroundColor(if (prefs.darkMode) Color.BLACK else Color.WHITE); web.visibility = View.VISIBLE; root.visibility = View.VISIBLE
+                        if (InFront.resumed(this)) rememberLastBook()
                         root.postOnAnimation { root.postOnAnimation { if (!isFinishing) cleanNow("the page is in", flash = prefs.darkMode) } }   /* the shelf out, the page in, one full */
                         val before = if (offlineCopy) null else store.offline(titleId)
                         landedAt(landed)

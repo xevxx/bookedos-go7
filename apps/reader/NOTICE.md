@@ -45,7 +45,7 @@ app's other fonts.
 
 ## AndroidX
 
-androidx.core, androidx.appcompat, androidx.documentfile, and the AndroidX libraries those bring with them (activity,
+androidx.core, androidx.appcompat, androidx.documentfile, androidx.recyclerview, and the AndroidX libraries those bring with them (activity,
 fragment, lifecycle, collection, emoji2, startup, profileinstaller and the rest): Apache License 2.0 (The Android Open
 Source Project). With them comes Guava's ListenableFuture interface (Google) and the JSpecify annotations: Apache
 License 2.0.

@@ -49,6 +49,7 @@ import com.bookedos.reader.dict.Dictionary
 import com.bookedos.reader.engine.Book
 import com.bookedos.reader.epd.DeviceBackend
 import com.bookedos.reader.epd.EpdBridgeBackend
+import com.bookedos.reader.epd.InFront
 import com.bookedos.reader.epd.PlainBackend
 import com.bookedos.reader.epd.UpdateQuality
 import org.json.JSONArray
@@ -160,7 +161,6 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
         val rec = db.book(id)
         if (rec == null || !File(rec.path).exists()) { PanelClean.toast(this, "That book is no longer on the device."); finish(); return }
         record = rec
-        prefs.lastBook = rec.id
         typo = Typography.fromJson(rec.typography) ?: prefs.typography
         pdfView = PdfView.fromJson(rec.pdfView)
 
@@ -189,13 +189,20 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
         val t = typo.copy(); val dpi = resources.displayMetrics.densityDpi
         engine.post {
             val b = try { openBook(File(rec.path), t) } catch (e: Exception) {
-                main.post { PanelClean.toast(this, "Could not open: ${e.message ?: e.javaClass.simpleName}", long = true); finish() }; return@post
+                main.post { openingFailed(e.message ?: e.javaClass.simpleName) }
+                return@post
             }
             b.pixelsPerPoint = dpi / 72f
             opened = b
             placeSaved()
             main.post { if (!isDestroyed) { previewFirst(b); book = b; relayout(restore = true) } }
         }
+    }
+
+    private fun openingFailed(reason: String) {
+        if (isDestroyed || isFinishing) return
+        PanelClean.toast(this, "Could not open: $reason", long = true)
+        finish()
     }
 
     // ------------------------------------------------------------------ layout and paging
@@ -260,9 +267,19 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
                 restore || oldCount <= 0 -> Place(record.anchor, record.page, record.pageCount)
                 else -> Place("", current, oldCount)
             }
-            val changed = b.layout(w, h, t)
+            val changed = try {
+                b.layout(w, h, t)
+            } catch (e: Exception) {
+                if (!restore || !intent.getBooleanExtra(EXTRA_STARTUP, false)) throw e
+                main.post { if (gen == generation && shown == null) openingFailed(e.message ?: "Layout failed") }
+                return@post
+            }
             if (changed) { engineLayout++; anchorPages.clear(); bookmarksPlaced.clear(); bookmarksMissed.clear() }
             val count = b.pageCount
+            if (restore && count <= 0 && intent.getBooleanExtra(EXTRA_STARTUP, false)) {
+                main.post { if (gen == generation && shown == null) openingFailed("This book has no readable pages") }
+                return@post
+            }
             val guess = Pages.rescale(from.page, from.count, count)
             val idx = (if (b.isReflowable && from.anchor.isNotBlank() && (changed || count != from.count)) b.locate(from.anchor, guess).let { if (it >= 0) it else guess }
                 else guess).coerceIn(0, (count - 1).coerceAtLeast(0))
@@ -460,7 +477,15 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
                     r?.bitmap?.recycle()
                     // failed: the page on the glass stays, and a dialog's clean held for the new one goes over it, and a
                     // sheet that asked for it goes as its X would take it
-                    if (r == null && gen == generation && target == wanted) { wanted = -1; releaseDialogClean(); jumpCameToNothing() }
+                    if (r == null && gen == generation && target == wanted) {
+                        wanted = -1
+                        if (shown == null && !abort.aborted && intent.getBooleanExtra(EXTRA_STARTUP, false)) {
+                            openingFailed("Could not display the saved page")
+                        } else {
+                            releaseDialogClean()
+                            jumpCameToNothing()
+                        }
+                    }
                     return@post
                 }
                 if (target == wanted) Log.i(TAG, "page $target rendered in ${SystemClock.elapsedRealtime() - t0} ms")
@@ -596,6 +621,7 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
         shownTop = r.top; page.contentTop = r.top.toFloat()
         page.bitmapInverted = r.inverted
         page.bitmap = r.bitmap
+        if (old == null && InFront.resumed(this)) rememberLastBook()
         previewBitmap?.let { if (it !== r.bitmap) it.recycle() }; previewBitmap = null
         if (old != null && old !== r && cache.values.none { it === old }) pictures.release(old.bitmap)
         page.bookmarked = bookmarkOn(db.bookmarksOf(record.id), pageIndex) != null
@@ -995,7 +1021,7 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
         val idx = pageIndex; val count = pageCount; val seen = shownLayout
         // Nothing laid out yet (the book still opening, or a window never measured): there is no place to save. Saving
         // one wrote page 0 of 0 over the real place and marked the book finished (the 09-21 install restarted blind).
-        if (count <= 0) return@Runnable
+        if (count <= 0 || (shown == null && intent.getBooleanExtra(EXTRA_STARTUP, false))) return@Runnable
         // the next screen of this book waits for this save before it reads where to open (placeSaved)
         val key = record.path; val done = CountDownLatch(1); saving[key] = done
         val posted = engine.post { try { savePlace(b, idx, count, seen) } finally { done.countDown(); saving.remove(key, done) } }
@@ -2153,6 +2179,10 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
     private var nudgeOn = false
     private val nudgeView by lazy { View(this).apply { setBackgroundColor(android.graphics.Color.BLACK); layoutParams = FrameLayout.LayoutParams(1, 1); root.addView(this) } }
 
+    private fun rememberLastBook() {
+        if (shown != null && !isFinishing && prefs.lastBook != record.id) prefs.lastBook = record.id
+    }
+
     override fun onResume() {
         super.onResume()
         if (isFinishing) return
@@ -2161,6 +2191,7 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
         // the reading opt-ins (Settings): the screen kept on from now, and Do Not Disturb while the book is in front
         pageOn.touched(); Quiet.reading(this)
         if (prefs.darkMode != builtDark) { recreate(); return }
+        rememberLastBook()
         // back from sleep with the status line settings still open: they bring the page in line when they close
         if (statusSheet != null) return
         page.progress = progressAt()
@@ -2267,6 +2298,7 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
         /** Where the status line of each book's saved page is kept, for the next open's preview. */
         private const val STATUS_PREFS = "reader_status_lines"
         const val EXTRA_BOOK = "book"
+        private const val EXTRA_STARTUP = "startup"
         /** screens searched between visits to the engine's queue (about 0.1 s) */
         private const val SEARCH_SLICE = 10
         /** screens counted between visits to the engine's queue */
@@ -2310,6 +2342,7 @@ class ReaderActivity : Activity(), ScreenCleans.CleansItself {
         }
 
         private const val TAG = "Reader"
-        fun open(ctx: Context, id: Long) = ctx.startActivity(Intent(ctx, ReaderActivity::class.java).putExtra(EXTRA_BOOK, id))
+        fun open(ctx: Context, id: Long, startup: Boolean = false) =
+            ctx.startActivity(Intent(ctx, ReaderActivity::class.java).putExtra(EXTRA_BOOK, id).putExtra(EXTRA_STARTUP, startup))
     }
 }

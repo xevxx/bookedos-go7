@@ -16,6 +16,7 @@ import com.bookedos.reader.data.StatusItem
 import com.bookedos.reader.data.StatusLayout
 import com.bookedos.reader.epd.UpdateQuality
 import com.bookedos.reader.plugin.libby.LibbyPlugin
+import com.bookedos.reader.plugin.libby.LibbyDownloadActivity
 import com.bookedos.reader.plugin.libby.LibbyReadActivity.Reach
 import com.bookedos.reader.plugin.libby.LibbyStore
 import com.bookedos.reader.ui.Design
@@ -400,6 +401,26 @@ class LibbyReadTest {
     }
 
     private fun openSkinned(): ActivityController<LibbyReadActivity> = FakeLibby.open(ctx).also { assertFalse(it.get().isFinishing) }
+
+    @Config(sdk = [35], shadows = [FakeLibbyWebView::class])
+    @Test fun aLibbyPageClearsTheStartupBookOnlyWhenReadOnScreen() {
+        FakeLibby.reset()
+        online(true)
+        val prefs = Prefs(ctx)
+        prefs.lastBook = 42
+        val download = FakeLibby.open(ctx, LibbyDownloadActivity::class.java)
+        assertEquals(42L, prefs.lastBook)
+        download.pause().stop().destroy()
+        val reader = FakeLibby.open(ctx, LibbyReadActivity::class.java, beforePage = { it.pause() })
+        assertEquals(42L, prefs.lastBook)
+        reader.resume()
+        assertEquals(-1L, prefs.lastBook)
+        reader.pause().stop()
+        prefs.lastBook = 23
+        reader.restart().resume()
+        assertEquals(-1L, prefs.lastBook)
+        reader.pause().stop().destroy()
+    }
 
     /** What the window asked of the panel itself, from [openWatched] on. */
     private val panel = PanelRecorder()
@@ -1022,7 +1043,13 @@ object FakeLibby {
      * The window as a loan opens in it: Libby's pass from a fake Libby service, then its page (this fake) takes the skin,
      * says it is ready, and the page is ours once Libby's reflow has had its time. Needs [FakeLibbyWebView] as the shadow.
      */
-    fun open(ctx: android.content.Context, panel: PanelRecorder? = null): ActivityController<LibbyReadActivity> {
+    fun open(ctx: android.content.Context, panel: PanelRecorder? = null): ActivityController<LibbyReadActivity> =
+        open(ctx, LibbyReadActivity::class.java, panel)
+
+    fun <T : LibbyReadActivity> open(
+        ctx: android.content.Context, screen: Class<T>, panel: PanelRecorder? = null,
+        beforePage: (ActivityController<T>) -> Unit = {},
+    ): ActivityController<T> {
         fun idle(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
         LibbyReadActivity.panelFor = panel?.let { p -> { _ -> p } }
         val http = LibbyTest.FakeHttp()
@@ -1031,14 +1058,15 @@ object FakeLibby {
         val b64 = java.util.Base64.getUrlEncoder().withoutPadding()
         LibbyStore(ctx).identity = b64.encodeToString("{\"alg\":\"none\"}".toByteArray()) + "." +
             b64.encodeToString(JSONObject().put("chip", JSONObject().put("id", "abcd-1")).put("exp", System.currentTimeMillis() / 1000 + 7 * 86_400L).toString().toByteArray()) + ".sig"
-        val intent = Intent(ctx, LibbyReadActivity::class.java).putExtra("card", "111").putExtra("title", "9001").putExtra("kind", "ebook").putExtra("name", "A Book")
-        val ctl = Robolectric.buildActivity(LibbyReadActivity::class.java, intent).setup()
+        val intent = Intent(ctx, screen).putExtra("card", "111").putExtra("title", "9001").putExtra("kind", "ebook").putExtra("name", "A Book")
+        val ctl = Robolectric.buildActivity(screen, intent).setup()
         fun all(v: View): List<View> = listOf(v) + if (v is ViewGroup) (0 until v.childCount).flatMap { all(v.getChildAt(it)) } else emptyList()
         val web = all(ctl.get().window.decorView).filterIsInstance<WebView>().single()
         // the loan is opened on the window's worker thread: its answer reaches the page through the main thread
         val t0 = System.currentTimeMillis()
         while (shadowOf(web).lastLoadedUrl == null && System.currentTimeMillis() - t0 < 5_000) { Thread.sleep(5); idle(0) }
         assertEquals("https://libbyapp.com/open/loan/111/9001?m=1", shadowOf(web).lastLoadedUrl)
+        beforePage(ctl)
         shadowOf(web).webViewClient.onPageFinished(web, "https://libbyapp.com/open/loan/111/9001")
         // the reflow, then Libby's question about another device's place, which is asked of it a little later
         idle(LibbyReadActivity.REFLOW_MS + LibbyReadActivity.PULL_SETTLE_MS + 500)

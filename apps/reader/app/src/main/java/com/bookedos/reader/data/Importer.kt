@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.core.database.sqlite.transaction
 import com.bookedos.reader.engine.Book
+import com.bookedos.reader.engine.epub.Epub
 import com.bookedos.reader.engine.layout.ReflowBook
 import java.io.File
 import java.io.FileOutputStream
@@ -164,7 +165,7 @@ class Importer(private val context: Context, private val db: Db) {
         // The provider's size is a hint for folder rescans. Record the bytes received before any conversion.
         val size = tmpIn.length()
         val tmp: File
-        val title: String; val author: String; val pageCount: Int
+        val title: String; val author: String; val authorSort: String; val pageCount: Int
         var thumbnail: Bitmap? = null
         try {
             tmp = if (tmpIn.extension == "txt") textToHtml(tmpIn) else tmpIn
@@ -177,6 +178,7 @@ class Importer(private val context: Context, private val db: Db) {
                 }
                 title = book.title.ifBlank { name.substringBeforeLast('.').replace('_', ' ') }
                 author = book.author
+                authorSort = book.authorSort
                 pageCount = if (book.isReflowable) 0 else book.pageCount
                 // EPUB and other formats may read images lazily from the file we opened.
                 thumbnail = coverThumbnail(book, name)
@@ -193,7 +195,7 @@ class Importer(private val context: Context, private val db: Db) {
         try {
             val id = try {
                 db.writableDatabase.transaction {
-                    val id = db.addBook(uri, kept.absolutePath, title, author, ext, size)
+                    val id = db.addBook(uri, kept.absolutePath, title, author, ext, size, authorSort)
                     if (id >= 0) {
                         takeIn(tmp, kept, move = true)
                         execSQL("UPDATE books SET page_count=? WHERE id=?", arrayOf(pageCount.toLong(), id))
@@ -253,6 +255,21 @@ class Importer(private val context: Context, private val db: Db) {
         }
         // a removed book's copy left aside when the app died reading its print (LibraryActivity.remove): an hour old at least
         files.filter { it.name.startsWith(REMOVED_PREFIX) && System.currentTimeMillis() - it.lastModified() > 3_600_000L }.forEach { it.delete() }
+    }
+
+    /** Package metadata only, on a worker. An empty value records that a book was checked. */
+    fun fillExistingAuthorSorts(): Boolean {
+        var changed = false
+        for (book in db.epubsWithoutAuthorSort()) {
+            val sort = try {
+                val (author, key) = Epub.authorMetadata(File(book.path))
+                key.takeIf { author == book.author }.orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            if (db.fillAuthorSort(book, sort) && sort.isNotEmpty()) changed = true
+        }
+        return changed
     }
 
     /** Best effort. A book without a thumbnail shows its title on the shelf. */

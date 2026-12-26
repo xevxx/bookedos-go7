@@ -2,6 +2,7 @@
 package com.bookedos.reader.ui
 
 import com.bookedos.reader.data.Db
+import com.bookedos.reader.data.AuthorOrder
 import com.bookedos.reader.data.ReadingTime
 import com.bookedos.reader.plugin.libby.Hold
 import com.bookedos.reader.plugin.libby.LibbyText
@@ -26,6 +27,7 @@ sealed class ShelfItem {
     abstract val source: Source
     abstract val title: String
     abstract val author: String
+    open val authorSort: String get() = ""
     /** When it was last opened on this reader (0: never). */
     abstract val opened: Long
     /** When it came to this reader (0: not known, a Libby loan read in Libby's reader). */
@@ -39,6 +41,7 @@ sealed class ShelfItem {
     class Book(val book: Db.Book, override val source: Source, val ends: Long = 0L) : ShelfItem() {
         override val title get() = book.title
         override val author get() = book.author
+        override val authorSort get() = book.authorSort.orEmpty()
         override val opened get() = book.opened
         override val added get() = book.added
         override val key get() = "b${book.id}"
@@ -91,17 +94,148 @@ object ShelfList {
         books.map { ShelfItem.Book(it, sourceOf(it, libbyEnds.keys), libbyEnds[it.id] ?: 0L) } +
             loans.filter { "${it.cardId}/${it.info.id}" !in downloaded }.map { ShelfItem.LibbyLoan(it, opened(it.info.id), read(it.info.id), offline(it.info.id)) }
 
-    /** [items] in the shelf's order ([sort]: "recent", "title", "author", "added"), as Prefs.librarySort names it. */
-    fun sorted(items: List<ShelfItem>, sort: String): List<ShelfItem> = when (sort) {
+    /** Keep a single surname key per displayed name, even when only some editions supply one. */
+    internal fun authorSortKeys(names: Iterable<Pair<String, String>>): Map<String, String> {
+        val keys = HashMap<String, String>()
+        val bylines = HashMap<String, String>()
+        for ((author, authorSort) in names) {
+            val key = authorGroupKey(author)
+            val sort = authorKey(authorSort)
+            if (key.isEmpty()) continue
+            if (sort.isNotEmpty()) keepFirst(keys, key, sort)
+            val name = authorKey(author)
+            if (invertedAuthor(name) != null) keepFirst(bylines, key, name)
+        }
+        return bylines + keys
+    }
+
+    private fun keepFirst(labels: MutableMap<String, String>, key: String, label: String) {
+        val current = labels[key]
+        if (current == null || compareValuesBy(label, current, String::lowercase, { it }) < 0) labels[key] = label
+    }
+
+    internal fun authorNames(items: List<ShelfItem>) = items.mapTo(LinkedHashSet()) { it.author to it.authorSort }
+
+    private val space = Regex("[\\s\\p{Z}]+")
+    private val surnameParticles = setOf("al", "bin", "da", "de", "del", "della", "der", "di", "dos", "du", "el", "la", "le", "ten", "ter", "van", "von")
+    private val nameSuffixes = setOf("jr", "sr", "ii", "iii", "iv", "v")
+    private val nameWords = Regex("[\\p{L}\\p{M}\\p{N}]+")
+    private val multipleAuthors = Regex("[;&/]|\\band\\b|\\s\\+\\s", RegexOption.IGNORE_CASE)
+
+    internal fun authorLabel(name: String): String = name.replace(space, " ").trim()
+    internal fun authorKey(name: String): String = authorLabel(name).lowercase()
+    private fun isSuffix(word: String): Boolean = word.trimEnd('.').lowercase() in nameSuffixes
+
+    /** Treat the two common orders of a single byline as one author. Leave multi-author credits intact. */
+    internal fun authorGroupKey(name: String): String {
+        val key = authorKey(name)
+        val (surname, given) = invertedAuthor(key) ?: run {
+            val suffix = key.substringAfter(',', "").trim()
+            return if (isSuffix(suffix) && !multipleAuthors.containsMatchIn(key)) {
+                "${key.substringBefore(',').trim()} $suffix"
+            } else key
+        }
+        val suffix = given.substringAfterLast(' ')
+        return if (' ' in given && isSuffix(suffix)) {
+            "${given.substringBeforeLast(' ')} $surname $suffix"
+        } else {
+            "$given $surname"
+        }
+    }
+
+    private fun invertedAuthor(name: String): Pair<String, String>? {
+        val surname = name.substringBefore(',').trim()
+        val given = name.substringAfter(',', "").trim()
+        if (surname.isEmpty() || given.isEmpty() || ',' in given || isSuffix(given) || multipleAuthors.containsMatchIn(name)) return null
+        return surname to given
+    }
+
+    private data class AuthorParts(val surname: String, val given: String, val suffix: String)
+
+    private fun authorParts(author: String): AuthorParts? {
+        val beforeComma = author.substringBefore(',').trim()
+        val afterComma = author.substringAfter(',', "").trim()
+        if (afterComma.isNotEmpty() && !isSuffix(afterComma)) return null
+        val words = beforeComma.split(' ')
+        var end = words.lastIndex
+        var suffix = afterComma
+        if (end > 0 && isSuffix(words[end])) {
+            if (suffix.isEmpty()) suffix = words[end]
+            end--
+        }
+        var start = end
+        while (start > 1 && words[start - 1].lowercase() in surnameParticles) start--
+        return AuthorParts(words.subList(start, end + 1).joinToString(" "), words.take(start).joinToString(" "), suffix)
+    }
+
+    private fun surnameKey(author: String): String {
+        val parts = authorParts(author) ?: return author
+        return if (parts.given.isEmpty()) parts.surname else "${parts.surname}, ${parts.given}"
+    }
+
+    /** Shared across editions so a filtered result or a group uses the same label as the rest of the shelf. */
+    internal fun surnameFirstLabels(names: Iterable<Pair<String, String>>): Map<String, String> {
+        val embedded = HashMap<String, String>()
+        val bylines = HashMap<String, String>()
+        for ((author, sort) in names) {
+            val key = authorGroupKey(author)
+            val original = authorLabel(author)
+            if (invertedAuthor(original) != null) keepFirst(bylines, key, original)
+            val label = authorLabel(sort)
+            if (invertedAuthor(label) == null) continue
+            // A sort value can contain an alias or extra information. Display it only when the name itself matches.
+            if (wordsInName(author) != wordsInName(label)) continue
+            keepFirst(embedded, key, label)
+        }
+        return names.map { it.first }.distinct().associateWith { author ->
+            val parts = authorParts(authorLabel(author))
+            if (parts == null || parts.given.isEmpty() || multipleAuthors.containsMatchIn(author)) return@associateWith author
+            val key = authorGroupKey(author)
+            embedded[key] ?: bylines[key] ?: listOf(parts.given, parts.suffix)
+                .filter(String::isNotEmpty).joinToString(" ", prefix = "${parts.surname}, ")
+        }
+    }
+
+    private fun wordsInName(name: String): List<String> = nameWords.findAll(name.lowercase()).map { it.value }.sorted().toList()
+
+    /** [items] in the shelf's order. An author sort also keeps the books within an author in title order. */
+    fun sorted(items: List<ShelfItem>, sort: String, order: AuthorOrder = AuthorOrder.DISPLAY_NAME,
+               authorKeys: Map<String, String> = emptyMap()): List<ShelfItem> = when (sort) {
         "title" -> items.sortedBy { it.title.lowercase() }
-        "author" -> items.sortedWith(compareBy<ShelfItem> { it.author.lowercase() }.thenBy { it.title.lowercase() })
+        "author", "author_grouped" -> {
+            val byTitle = compareBy<ShelfItem> { it.title.lowercase() }.thenBy { it.key }
+            when {
+                order == AuthorOrder.SURNAME -> {
+                    val embedded = authorKeys.ifEmpty { authorSortKeys(authorNames(items)) }
+                    val names = items.map { it.author }.distinct().associateWith(::authorGroupKey)
+                    val keys = names.values.distinct().associateWith { embedded[it] ?: surnameKey(it) }
+                    items.sortedWith(compareBy<ShelfItem> { names.getValue(it.author).isEmpty() }
+                        .thenBy { keys.getValue(names.getValue(it.author)) }.thenBy { names.getValue(it.author) }.then(byTitle))
+                }
+                sort == "author_grouped" -> {
+                    val names = items.map { it.author }.distinct().associateWith(::authorGroupKey)
+                    items.sortedWith(compareBy<ShelfItem> { names.getValue(it.author).isEmpty() }
+                        .thenBy { names.getValue(it.author) }.then(byTitle))
+                }
+                else -> items.sortedWith(compareBy<ShelfItem> { it.author.lowercase() }.thenBy { it.title.lowercase() })
+            }
+        }
         "added" -> items.sortedByDescending { it.added }
         else -> items.sortedWith(compareByDescending<ShelfItem> { it.opened }.thenByDescending { it.added })
     }
 
-    /** What a search of the shelf leaves: the title or the author has [q] in it. */
-    fun matching(items: List<ShelfItem>, q: String): List<ShelfItem> =
-        if (q.isEmpty()) items else items.filter { it.title.contains(q, true) || it.author.contains(q, true) }
+    /** Match the stored author name and any formatted label the shelf shows for it. */
+    fun matching(items: List<ShelfItem>, q: String, authorLabels: Map<String, String> = emptyMap(),
+                 authorAliases: Map<String, List<String>> = emptyMap()): List<ShelfItem> {
+        if (q.isEmpty()) return items
+        fun matchesName(name: String) = name.contains(q, true) || authorLabels[name]?.contains(q, true) == true
+        val matchingAliases = authorAliases.values.asSequence().filter { names ->
+            names.size > 1 && names.any(::matchesName)
+        }.flatten().toSet()
+        return items.filter {
+            it.title.contains(q, true) || matchesName(it.author) || it.author in matchingAliases
+        }
+    }
 
     /**
      * A Libby book's loan, said on its line: "Due in 21 days", "Loan ended" ([ends] 1, or past), nothing when there is
@@ -217,8 +351,8 @@ object ShelfList {
      * The second line in the compact view: the author and the source, then a Libby loan's end (Libby's books show
      * when they expire), or a book's format.
      */
-    fun compactLine(item: ShelfItem, now: Long = System.currentTimeMillis()): String = listOfNotNull(
-        item.author.ifBlank { null }, item.source.label,
+    fun compactLine(item: ShelfItem, now: Long = System.currentTimeMillis(), authorLabel: String = item.author): String = listOfNotNull(
+        authorLabel.ifBlank { null }, item.source.label,
         when (item) {
             is ShelfItem.Book -> if (item.source == Source.LIBBY) loanLine(item.ends, now) ?: item.book.format.uppercase().ifBlank { null } else item.book.format.uppercase().ifBlank { null }
             is ShelfItem.LibbyLoan -> loanLine(item.loan.expires, now)
